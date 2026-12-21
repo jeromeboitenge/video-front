@@ -892,6 +892,54 @@ describe('editor media and timeline flow', () => {
     await waitFor(() => expect(JSON.parse(localStorage.getItem('frameforge:last-project') ?? '{}').imageLayers[0]).toMatchObject({ paint: true, blendMode: 'difference' }));
   });
 
+  it('switches Image Studio tools with Photoshop shortcuts and swaps colors', async () => {
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Image Studio' }));
+    const checked = (name: string) => screen.getByRole('radio', { name }).getAttribute('aria-checked');
+    fireEvent.keyDown(window, { key: 'm' });
+    expect(checked('Marquee')).toBe('true');
+    expect(screen.getByRole('application', { name: 'marquee tool surface' })).toBeTruthy();
+    fireEvent.keyDown(window, { key: 'M', shiftKey: true });
+    expect(checked('Ellipse')).toBe('true');
+    fireEvent.keyDown(window, { key: 'w' });
+    expect(checked('Magic wand')).toBe('true');
+    expect(screen.getByRole('slider', { name: 'Tolerance' })).toBeTruthy();
+    fireEvent.keyDown(window, { key: 'G', shiftKey: true });
+    expect(checked('Gradient')).toBe('true');
+    expect(screen.getByRole('combobox', { name: 'Gradient type' })).toBeTruthy();
+    fireEvent.keyDown(window, { key: 'h' });
+    expect(checked('Hand')).toBe('true');
+    fireEvent.keyDown(window, { key: 'v' });
+    expect(checked('Move')).toBe('true');
+    expect(screen.queryByRole('application', { name: /tool surface/ })).toBeNull();
+    const foreground = screen.getByLabelText('Foreground color') as HTMLInputElement;
+    const background = screen.getByLabelText('Background color') as HTMLInputElement;
+    fireEvent.change(foreground, { target: { value: '#ff0000' } });
+    expect(background.value).toBe('#ffffff');
+    fireEvent.keyDown(window, { key: 'x' });
+    expect(foreground.value).toBe('#ffffff');
+    expect(background.value).toBe('#ff0000');
+    fireEvent.keyDown(window, { key: 'd' });
+    expect(foreground.value).toBe('#000000');
+    expect(background.value).toBe('#ffffff');
+  });
+
+  it('applies layer adjustments and styles, previews them with a filter and saves them with undo', async () => {
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Image Studio' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Add shape layer' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Add Heart layer' }));
+    await waitFor(() => expect(JSON.parse(localStorage.getItem('frameforge:last-project') ?? '{}').imageLayers).toHaveLength(1));
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Drop shadow' }));
+    fireEvent.change(screen.getByRole('slider', { name: 'Brightness' }), { target: { value: '25' } });
+    await waitFor(() => expect(JSON.parse(localStorage.getItem('frameforge:last-project') ?? '{}').imageLayers[0]).toMatchObject({ adjust: { brightness: 25 }, style: { dropShadow: { enabled: true } } }));
+    const group = document.querySelector<HTMLElement>('.layer-fx-group');
+    expect(group?.style.filter).toContain('brightness(1.25)');
+    expect(group?.style.filter).toContain('drop-shadow');
+    fireEvent.keyDown(window, { key: 'z', ctrlKey: true });
+    await waitFor(() => expect(JSON.parse(localStorage.getItem('frameforge:last-project') ?? '{}').imageLayers[0].adjust).toBeUndefined());
+  });
+
   it('adds a shape element from the Elements library, shows it on the preview and timeline, and deletes it', async () => {
     render(<App />);
     fireEvent.click(screen.getByRole('button', { name: 'Elements' }));

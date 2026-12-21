@@ -1,8 +1,13 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type PointerEvent as ReactPointerEvent } from 'react';
-import { ArrowDown, ArrowUp, AudioLines, Building2, Captions, ChevronDown, CircleHelp, Clapperboard, Cloud, Command, Copy, Download, Eye, EyeOff, Film, FolderOpen, Frame, Gauge, Image, Layers3, Lock, LockKeyhole, Magnet, Maximize2, MoreHorizontal, Music2, PanelLeftClose, Pause, Pencil, Play, Plus, Redo2, Scissors, Settings2, Shapes, Sparkles, Square, Trash2, Type, Undo2, Unlock, Upload, Volume2, WandSparkles, ZoomIn, ZoomOut } from 'lucide-react';
-import { CANVAS_PRESETS, clipDurationAtSpeed, clipSourceTimeAt, clipTransformAt, clipTransformStyle, clipVisualOpacityAt, formatTime, FRAME_RATE_PRESETS, makeProject, MAX_CANVAS_DIMENSION, MAX_CANVAS_PIXELS, MAX_CLIP_SPEED, MIN_CLIP_SPEED, parseProjectDocument, type ClipKeyframe, type ImageLayer, type MediaAsset, type ProjectDocument, type TextOverlay, type TimelineClip, type ToolId, type Track } from './model';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react';
+import { ArrowDown, ArrowUp, AudioLines, Brush, Eraser, FlipHorizontal2, FlipVertical2, Move, Building2, Captions, ChevronDown, CircleHelp, Clapperboard, Cloud, Command, Copy, Download, Eye, EyeOff, Film, FolderOpen, Frame, Gauge, Image, Layers3, Lock, LockKeyhole, Magnet, Maximize2, MoreHorizontal, Music2, PanelLeftClose, Pause, Pencil, Play, Plus, Redo2, Scissors, Settings2, Shapes, Sparkles, Square, Trash2, Type, Undo2, Unlock, Upload, Volume2, WandSparkles, ZoomIn, ZoomOut } from 'lucide-react';
+import { BLEND_MODES, CANVAS_PRESETS, FONT_FAMILIES, type ShapeKind, type TimelineElement, clipDurationAtSpeed, clipSourceTimeAt, clipTransformAt, clipTransformStyle, formatTime, FRAME_RATE_PRESETS, makeProject, MAX_CANVAS_DIMENSION, MAX_CANVAS_PIXELS, MAX_CLIP_SPEED, MIN_CLIP_SPEED, parseProjectDocument, type ClipKeyframe, type ImageLayer, type TransitionStyle, type MediaAsset, type ProjectDocument, type TextOverlay, type TimelineClip, type ToolId, type Track } from './model';
 import { defaultColorAdjustment, effectRegistry, effectStyle, type AppliedEffect, type ColorAdjustment, type EffectId } from './effects';
-import { audioGainAt, renderEditedImage, renderProjectVideo } from './export';
+import { audioGainAt, renderEditedImage, renderProjectVideo, supportedVideoFormats, type ImageExportType, type VideoExportFormat } from './export';
+import { clipMotionAt, clipMotionStyle, textMotionAt } from './motion';
+import { createBlankLayerBlob, defaultBrush, type BrushSettings } from './paint';
+import { PaintLayerCanvas } from './PaintLayerCanvas';
+import { defaultShape, defaultText, drawVectorLayer, shapeLabels } from './elements';
+import { ElementsLayer, ElementsPanel, ShapePicker, ShapeStyleFields, TextSpecFields, VectorLayerSvg } from './ElementsView';
 import { ApiError, authenticate, createCloudProjectVersion, deleteCloudMedia, deleteCloudProject, getCloudMediaContent, getCloudProject, getCurrentUser, listCloudMedia, listCloudProjectVersions, listCloudProjects, restoreCloudProjectVersion, saveCloudProject, uploadCloudMedia, type CloudMedia, type CloudProject, type CloudProjectVersion } from './api';
 import { readMedia, storeMedia } from './mediaStore';
 import { decodeAudioWaveform, waveformPeaksForClip, type AudioWaveform } from './waveform';
@@ -68,7 +73,11 @@ type ImageLayerResize = {
   changed: boolean;
 };
 
-function TimelineComposition({ items, mediaUrls, effects, colorAdjustments, overlays, playhead, selectedOverlayId, onSelectOverlay, onMediaElement, onMediaMetadata }: {
+function TimelineComposition({ items, mediaUrls, effects, colorAdjustments, overlays, playhead, selectedOverlayId, onSelectOverlay, onMediaElement, onMediaMetadata, canvasWidth, canvasHeight, children, activeElements = 0 }: {
+  children?: ReactNode;
+  activeElements?: number;
+  canvasWidth: number;
+  canvasHeight: number;
   items: TimelinePreviewItem[];
   mediaUrls: Record<string, string>;
   effects: AppliedEffect[];
@@ -81,19 +90,32 @@ function TimelineComposition({ items, mediaUrls, effects, colorAdjustments, over
   onMediaMetadata: (clipId: string, duration: number) => void;
 }) {
   const visuals = items.filter(({ asset, track }) => track.kind === 'video' && !track.hidden && asset.kind !== 'audio');
-  return <div className="timeline-composition" data-testid="timeline-composition">
+  const hasGraphics = activeElements > 0 || overlays.some((overlay) => playhead >= overlay.start && playhead < overlay.start + overlay.duration);
+  const frameRef = useRef<HTMLDivElement>(null);
+  const frameWidth = frameRef.current?.clientWidth || 320;
+  const frameHeight = frameRef.current?.clientHeight || 568;
+  return <div className="timeline-composition" data-testid="timeline-composition" ref={frameRef}>
     {visuals.map(({ clip, asset }) => {
       const url = mediaUrls[asset.id];
       const style = effectStyle(effects, asset.id, colorAdjustments[asset.id]);
-      return <div className="timeline-composition-layer" key={clip.id} data-clip-id={clip.id} aria-label={asset.name} style={{ opacity: clipVisualOpacityAt(clip, playhead) }}>
-        {url && asset.kind === 'video' && <video ref={(element) => onMediaElement(clip.id, element)} src={url} style={{ filter: style.filter, transform: clipTransformStyle(clip, playhead - clip.start) }} playsInline preload="auto" muted onLoadedMetadata={(event) => onMediaMetadata(clip.id, event.currentTarget.duration)}/>}
-        {url && asset.kind === 'image' && <img src={url} alt={asset.name} style={{ filter: style.filter, transform: clipTransformStyle(clip, playhead - clip.start) }}/>}
+      const motion = clipMotionStyle(clipMotionAt(clip, playhead), frameWidth);
+      const filter = `${style.filter ?? ''}${motion.filterSuffix}`.trim() || undefined;
+      const mediaTransform = clipTransformStyle(clip, playhead - clip.start, canvasWidth, canvasHeight);
+      return <div className="timeline-composition-layer" key={clip.id} data-clip-id={clip.id} aria-label={asset.name} style={{ opacity: motion.opacity, transform: motion.transform, clipPath: motion.clipPath }}>
+        {url && asset.kind === 'video' && <video ref={(element) => onMediaElement(clip.id, element)} src={url} style={{ filter, transform: mediaTransform }} playsInline preload="auto" muted onLoadedMetadata={(event) => onMediaMetadata(clip.id, event.currentTarget.duration)}/>}
+        {url && asset.kind === 'image' && <img src={url} alt={asset.name} style={{ filter, transform: mediaTransform }}/>}
         {!url && <div className="timeline-media-unavailable">{asset.name}</div>}
         {style.vignette > 0 && <span className="timeline-media-vignette" style={{ background: `radial-gradient(ellipse at center, transparent 38%, rgba(0,0,0,${style.vignette * 0.78}) 100%)` }}/>}
       </div>;
     })}
-    {!visuals.length && <div className="timeline-composition-empty">No visual clip at this time</div>}
-    {overlays.filter((overlay) => playhead >= overlay.start && playhead < overlay.start + overlay.duration).map((overlay) => <div key={overlay.id} className={`timeline-text-overlay ${overlay.kind} position-${overlay.position} ${selectedOverlayId === overlay.id ? 'overlay-selected' : ''}`} onClick={(event) => { event.stopPropagation(); onSelectOverlay(overlay.id); }} style={{ color: overlay.color, fontSize: `${Math.max(12, overlay.fontSize * 0.28)}px`, fontFamily: overlay.fontFamily ?? 'Manrope', fontWeight: overlay.fontWeight ?? 'bold', fontStyle: overlay.italic ? 'italic' : 'normal', textAlign: overlay.align ?? 'center', WebkitTextStroke: `${overlay.outlineWidth ?? 0}px ${overlay.outlineColor ?? '#111111'}` }}>{overlay.text}</div>)}
+    {!visuals.length && !hasGraphics && <div className="timeline-composition-empty">No visual clip at this time</div>}
+    {children}
+    {overlays.filter((overlay) => playhead >= overlay.start && playhead < overlay.start + overlay.duration).map((overlay) => {
+      const textMotion = textMotionAt(overlay, playhead);
+      const animated = textMotion.offsetY !== 0 || textMotion.scale !== 1;
+      const transform = animated ? `${overlay.position === 'center' ? 'translateY(-50%) ' : ''}translateY(${textMotion.offsetY * frameHeight}px) scale(${textMotion.scale})` : undefined;
+      return textMotion.visibleText ? <div key={overlay.id} className={`timeline-text-overlay ${overlay.kind} position-${overlay.position} ${selectedOverlayId === overlay.id ? 'overlay-selected' : ''}`} onClick={(event) => { event.stopPropagation(); onSelectOverlay(overlay.id); }} style={{ opacity: textMotion.opacity, transform, color: overlay.color, fontSize: `${Math.max(12, overlay.fontSize * 0.28)}px`, fontFamily: overlay.fontFamily ?? 'Manrope', fontWeight: overlay.fontWeight ?? 'bold', fontStyle: overlay.italic ? 'italic' : 'normal', textAlign: overlay.align ?? 'center', WebkitTextStroke: `${overlay.outlineWidth ?? 0}px ${overlay.outlineColor ?? '#111111'}` }}>{textMotion.visibleText}</div> : null;
+    })}
     {items.filter(({ track, asset }) => track.kind === 'audio' && (asset.kind === 'audio' || asset.kind === 'video')).map(({ clip, asset }) => {
       const url = mediaUrls[asset.id];
       return url ? <audio key={clip.id} ref={(element) => onMediaElement(clip.id, element)} src={url} preload="auto" onLoadedMetadata={(event) => onMediaMetadata(clip.id, event.currentTarget.duration)}/> : null;
@@ -143,6 +165,16 @@ export default function App() {
   const [cloudMediaReload, setCloudMediaReload] = useState(0);
   const [addingCloudMediaId, setAddingCloudMediaId] = useState('');
   const [selectedImageLayerId, setSelectedImageLayerId] = useState<string | null>(null);
+  const [imageTool, setImageTool] = useState<'move' | 'brush' | 'eraser'>('move');
+  const [selectedElementId, setSelectedElementId] = useState<string | null>(null);
+  const [shapePickerOpen, setShapePickerOpen] = useState(false);
+  const liveEditOrigin = useRef<ProjectDocument | null>(null);
+  const graphicDrag = useRef<{ type: 'overlay' | 'element'; id: string; mode: 'move' | 'trim-start' | 'trim-end'; originX: number; secondsPerPixel: number; start: number; duration: number; origin: ProjectDocument; changed: boolean } | null>(null);
+  const [brush, setBrush] = useState<BrushSettings>(defaultBrush);
+  const [imageExportType, setImageExportType] = useState<ImageExportType>('image/png');
+  const [videoFormats] = useState<VideoExportFormat[]>(() => supportedVideoFormats());
+  const [videoFormat, setVideoFormat] = useState<VideoExportFormat>(() => supportedVideoFormats().includes('mp4') ? 'mp4' : 'webm');
+  const [videoQuality, setVideoQuality] = useState<'standard' | 'high' | 'max'>('high');
   const [selectedClipId, setSelectedClipId] = useState<string | null>(null);
   const [selectedTextOverlayId, setSelectedTextOverlayId] = useState<string | null>(null);
   const [trackManagerOpen, setTrackManagerOpen] = useState(false);
@@ -210,7 +242,9 @@ export default function App() {
   const lastClipEnd = Math.max(
     project.clips.reduce((end, clip) => Math.max(end, clip.start + clip.duration), 0),
     project.textOverlays.reduce((end, overlay) => Math.max(end, overlay.start + overlay.duration), 0),
+    project.elements.reduce((end, element) => Math.max(end, element.start + element.duration), 0),
   );
+  const selectedElement = project.elements.find((element) => element.id === selectedElementId);
   const duration = Math.max(24, Math.ceil(lastClipEnd / 12) * 12);
   const selectedAsset = project.assets.find((asset) => asset.id === selectedAssetId);
   const selectedImageLayer = project.imageLayers.find((layer) => layer.id === selectedImageLayerId);
@@ -575,6 +609,7 @@ export default function App() {
       else if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'd') {
         event.preventDefault();
         if (activeTool === 'image' && selectedImageLayerId) duplicateImageLayer(selectedImageLayerId);
+        else if (activeTool === 'elements' && selectedElementId) duplicateElement(selectedElementId);
         else if ((activeTool === 'text' || activeTool === 'captions') && selectedTextOverlayId) duplicateTextOverlay(selectedTextOverlayId);
         else duplicateSelectedClip();
       }
@@ -587,11 +622,28 @@ export default function App() {
         const [dx, dy] = event.key === 'ArrowLeft' ? [-step, 0] : event.key === 'ArrowRight' ? [step, 0] : event.key === 'ArrowUp' ? [0, -step] : [0, step];
         updateImageLayer(layer.id, { x: layer.x + dx, y: layer.y + dy });
       }
+      else if (activeTool === 'elements' && selectedElement && ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(event.key)
+        && !(event.target instanceof HTMLInputElement) && !(event.target instanceof HTMLTextAreaElement) && !(event.target instanceof HTMLSelectElement)) {
+        event.preventDefault();
+        const step = event.shiftKey ? 10 : 1;
+        const [dx, dy] = event.key === 'ArrowLeft' ? [-step, 0] : event.key === 'ArrowRight' ? [step, 0] : event.key === 'ArrowUp' ? [0, -step] : [0, step];
+        updateElement({ ...selectedElement, x: selectedElement.x + dx / project.canvas.width, y: selectedElement.y + dy / project.canvas.height });
+      }
+      else if (activeTool === 'image' && !event.ctrlKey && !event.metaKey && ['v', 'b', 'e'].includes(event.key.toLowerCase())
+        && !(event.target instanceof HTMLInputElement) && !(event.target instanceof HTMLTextAreaElement) && !(event.target instanceof HTMLSelectElement)) {
+        setImageTool(event.key.toLowerCase() === 'b' ? 'brush' : event.key.toLowerCase() === 'e' ? 'eraser' : 'move');
+      }
+      else if (activeTool === 'image' && imageTool !== 'move' && (event.key === '[' || event.key === ']')
+        && !(event.target instanceof HTMLInputElement) && !(event.target instanceof HTMLTextAreaElement)) {
+        setBrush((value) => ({ ...value, size: Math.max(1, Math.min(400, Math.round(value.size * (event.key === ']' ? 1.2 : 1 / 1.2)))) }));
+      }
       else if (event.code === 'Space' && !(event.target instanceof HTMLInputElement) && !(event.target instanceof HTMLTextAreaElement) && !(event.target instanceof HTMLSelectElement)) { event.preventDefault(); togglePlayback(); }
       else if (event.key.toLowerCase() === 's' && !(event.target instanceof HTMLInputElement) && !(event.target instanceof HTMLTextAreaElement) && !(event.target instanceof HTMLSelectElement)) splitSelectedClip();
       else if ((event.key === 'Delete' || event.key === 'Backspace') && !(event.target instanceof HTMLInputElement) && !(event.target instanceof HTMLTextAreaElement) && !(event.target instanceof HTMLSelectElement)) {
         if (activeTool === 'image' && selectedImageLayerId) deleteImageLayer(selectedImageLayerId);
+        else if (activeTool === 'elements' && selectedElementId) removeElement(selectedElementId);
         else if ((activeTool === 'text' || activeTool === 'captions') && selectedTextOverlayId) removeTextOverlay(selectedTextOverlayId);
+        else if (event.shiftKey) rippleDeleteSelectedClip();
         else deleteSelectedClip();
       }
     };
@@ -669,7 +721,67 @@ export default function App() {
     commit({ ...project, imageLayers: project.imageLayers.filter((layer) => layer.id !== layerId) });
     if (selectedImageLayerId === layerId) setSelectedImageLayerId(null);
   }
-  function beginImageLayerDrag(event: ReactPointerEvent<HTMLImageElement>, layer: ImageLayer) {
+  /** Adds a transparent, canvas-sized raster layer above the current selection for brush work. */
+  async function addPaintLayer() {
+    try {
+      const width = Math.min(project.canvas.width, 4096);
+      const height = Math.min(project.canvas.height, 4096);
+      const blob = await createBlankLayerBlob(width, height);
+      const assetId = crypto.randomUUID();
+      await storeMedia(assetId, blob);
+      const url = URL.createObjectURL(blob);
+      mediaUrlMap.current = { ...mediaUrlMap.current, [assetId]: url };
+      setMediaUrls({ ...mediaUrlMap.current });
+      let number = 1;
+      while (project.imageLayers.some((layer) => layer.name === `Paint layer ${number}`)) number += 1;
+      const name = `Paint layer ${number}`;
+      const asset: MediaAsset = { id: assetId, name: `${name}.png`, kind: 'image', mimeType: 'image/png', size: blob.size };
+      const layer: ImageLayer = { id: crypto.randomUUID(), assetId, name, visible: true, locked: false, opacity: 1, blendMode: 'normal', mask: 'none', x: 0, y: 0, scale: 1, rotation: 0, cropLeft: 0, cropTop: 0, cropRight: 0, cropBottom: 0, paint: true };
+      const index = project.imageLayers.findIndex((item) => item.id === selectedImageLayerId);
+      const imageLayers = index < 0 ? [...project.imageLayers, layer] : [...project.imageLayers.slice(0, index + 1), layer, ...project.imageLayers.slice(index + 1)];
+      commit({ ...project, assets: [...project.assets, asset], imageLayers });
+      setSelectedImageLayerId(layer.id);
+      setSelectedAssetId(assetId);
+      setImageTool('brush');
+      setNotice(`${name} added. Paint with the brush (B) or erase (E).`);
+    } catch (error) {
+      setNotice(`Could not create a paint layer: ${(error as Error).message}`);
+    }
+  }
+  /**
+   * Stores a painted stroke as a new image asset and points the layer at it. Keeping the previous
+   * asset in IndexedDB makes every stroke undoable through the normal project undo stack.
+   */
+  async function applyLayerPixels(layerId: string, blob: Blob) {
+    const layer = project.imageLayers.find((item) => item.id === layerId);
+    const previous = layer && project.assets.find((asset) => asset.id === layer.assetId);
+    if (!layer || !previous) return;
+    try {
+      const assetId = crypto.randomUUID();
+      await storeMedia(assetId, blob);
+      const url = URL.createObjectURL(blob);
+      mediaUrlMap.current = { ...mediaUrlMap.current, [assetId]: url };
+      setMediaUrls({ ...mediaUrlMap.current });
+      const baseName = previous.name.replace(/\.[^.]+$/, '');
+      const asset: MediaAsset = { id: assetId, name: `${baseName}.png`, kind: 'image', mimeType: 'image/png', size: blob.size };
+      const stillUsed = project.clips.some((clip) => clip.assetId === previous.id) || project.imageLayers.some((item) => item.id !== layerId && item.assetId === previous.id);
+      const copiedEffects = project.effects.filter((effect) => effect.assetId === previous.id).map((effect) => ({ ...effect, id: crypto.randomUUID(), assetId }));
+      const colorAdjustments = { ...project.colorAdjustments };
+      if (colorAdjustments[previous.id]) colorAdjustments[assetId] = colorAdjustments[previous.id];
+      if (!stillUsed) delete colorAdjustments[previous.id];
+      commit({
+        ...project,
+        assets: [...project.assets.filter((item) => stillUsed || item.id !== previous.id), asset],
+        effects: [...project.effects.filter((effect) => stillUsed || effect.assetId !== previous.id), ...copiedEffects],
+        colorAdjustments,
+        imageLayers: project.imageLayers.map((item) => item.id === layerId ? { ...item, assetId } : item),
+      });
+      if (selectedAssetId === previous.id) setSelectedAssetId(assetId);
+    } catch (error) {
+      setNotice(`Could not save the brush stroke: ${(error as Error).message}`);
+    }
+  }
+  function beginImageLayerDrag(event: ReactPointerEvent<Element>, layer: ImageLayer) {
     if (layer.locked) return;
     event.preventDefault();
     const bounds = event.currentTarget.parentElement?.getBoundingClientRect();
@@ -682,7 +794,7 @@ export default function App() {
       originalX: layer.x, originalY: layer.y, originalProject: project, changed: false,
     };
   }
-  function moveImageLayer(event: ReactPointerEvent<HTMLImageElement>) {
+  function moveImageLayer(event: ReactPointerEvent<Element>) {
     const drag = imageLayerDrag.current;
     if (!drag) return;
     event.preventDefault();
@@ -917,6 +1029,141 @@ export default function App() {
   function updateTransition(field: 'transitionIn' | 'transitionOut', value: number) {
     if (!selectedClip) return;
     commit({ ...project, clips: project.clips.map((clip) => clip.id === selectedClip.id ? { ...clip, [field]: value || undefined } : clip) });
+  }
+  function updateTransitionStyle(field: 'transitionInStyle' | 'transitionOutStyle', style: TransitionStyle) {
+    if (!selectedClip) return;
+    const durationField = field === 'transitionInStyle' ? 'transitionIn' : 'transitionOut';
+    // Picking a style on a clip without a transition gives it a sensible default length.
+    const length = selectedClip[durationField] || Math.min(0.5, selectedClip.duration / 2);
+    commit({ ...project, clips: project.clips.map((clip) => clip.id === selectedClip.id ? { ...clip, [field]: style, [durationField]: length } : clip) });
+  }
+  /** Starts a drag-style edit: intermediate states skip the undo stack and the original is pushed once at the end. */
+  function beginLiveEdit() { liveEditOrigin.current ??= project; }
+  function endLiveEdit() {
+    if (!liveEditOrigin.current) return;
+    undoStack.current.push(liveEditOrigin.current);
+    redoStack.current = [];
+    liveEditOrigin.current = null;
+  }
+  function liveUpdateElement(id: string, patch: Partial<TimelineElement>) {
+    setProject((current) => ({ ...current, elements: current.elements.map((element) => element.id === id ? { ...element, ...patch } : element) }));
+    setSaved(false);
+  }
+  function addElement(content: Pick<TimelineElement, 'shape' | 'sticker'>) {
+    const element: TimelineElement = { id: crypto.randomUUID(), start: Math.max(0, Math.round(playhead * project.canvas.fps) / project.canvas.fps), duration: 3, x: 0.5, y: 0.5, rotation: 0, opacity: 1, animation: 'pop', ...content };
+    commit({ ...project, elements: [...project.elements, element] });
+    setSelectedElementId(element.id);
+    setPreviewMode('timeline');
+    setNotice(`${element.sticker ? `Sticker ${element.sticker.emoji}` : shapeLabels[element.shape!.kind]} added at ${element.start.toFixed(1)} s. Drag it on the preview to place it.`);
+  }
+  function updateElement(updated: TimelineElement) {
+    commit({ ...project, elements: project.elements.map((element) => element.id === updated.id ? updated : element) });
+  }
+  function duplicateElement(id: string) {
+    const element = project.elements.find((item) => item.id === id);
+    if (!element) return;
+    const copy = { ...element, id: crypto.randomUUID(), x: element.x + 0.03, y: element.y + 0.03 };
+    commit({ ...project, elements: [...project.elements, copy] });
+    setSelectedElementId(copy.id);
+  }
+  function removeElement(id: string) {
+    commit({ ...project, elements: project.elements.filter((element) => element.id !== id) });
+    if (selectedElementId === id) setSelectedElementId(null);
+  }
+  function selectElement(id: string) {
+    setSelectedElementId(id);
+    setActiveTool('elements');
+    setPreviewMode('timeline');
+  }
+  /** Image Studio: vector shape and text layers need no media asset. */
+  function addVectorLayer(content: Pick<ImageLayer, 'shape' | 'text'>) {
+    const base = content.shape ? shapeLabels[content.shape.kind] : 'Text';
+    let number = 1;
+    while (project.imageLayers.some((layer) => layer.name === `${base} ${number}`)) number += 1;
+    const layer: ImageLayer = { id: crypto.randomUUID(), assetId: '', name: `${base} ${number}`, visible: true, locked: false, opacity: 1, blendMode: 'normal', mask: 'none', x: 0, y: 0, scale: 1, rotation: 0, cropLeft: 0, cropTop: 0, cropRight: 0, cropBottom: 0, ...content };
+    const index = project.imageLayers.findIndex((item) => item.id === selectedImageLayerId);
+    const imageLayers = index < 0 ? [...project.imageLayers, layer] : [...project.imageLayers.slice(0, index + 1), layer, ...project.imageLayers.slice(index + 1)];
+    commit({ ...project, imageLayers });
+    setSelectedImageLayerId(layer.id);
+    setImageTool('move');
+    setShapePickerOpen(false);
+  }
+  /** Converts a shape or text layer to pixels so it can be painted on, like Photoshop's Rasterize Layer. */
+  async function rasterizeLayer(layerId: string) {
+    const layer = project.imageLayers.find((item) => item.id === layerId);
+    if (!layer || !(layer.shape || layer.text)) return;
+    try {
+      const canvas = document.createElement('canvas');
+      canvas.width = project.canvas.width;
+      canvas.height = project.canvas.height;
+      const context = canvas.getContext('2d');
+      if (!context) throw new Error('Canvas is unavailable in this browser.');
+      context.translate(canvas.width / 2, canvas.height / 2);
+      drawVectorLayer(context, layer);
+      const blob = await new Promise<Blob>((resolve, reject) => canvas.toBlob((result) => result ? resolve(result) : reject(new Error('Could not encode the layer.')), 'image/png'));
+      const assetId = crypto.randomUUID();
+      await storeMedia(assetId, blob);
+      mediaUrlMap.current = { ...mediaUrlMap.current, [assetId]: URL.createObjectURL(blob) };
+      setMediaUrls({ ...mediaUrlMap.current });
+      const asset: MediaAsset = { id: assetId, name: `${layer.name}.png`, kind: 'image', mimeType: 'image/png', size: blob.size };
+      const { shape: _shape, text: _text, ...rest } = layer;
+      commit({ ...project, assets: [...project.assets, asset], imageLayers: project.imageLayers.map((item) => item.id === layerId ? { ...rest, assetId, paint: true } : item) });
+      setNotice(`${layer.name} rasterized. You can now paint on it.`);
+    } catch (error) {
+      setNotice(`Could not rasterize the layer: ${(error as Error).message}`);
+    }
+  }
+  /** Timeline blocks for titles, captions and elements: move, or trim either edge. */
+  function beginGraphicDrag(event: ReactPointerEvent<HTMLDivElement>, type: 'overlay' | 'element', id: string, start: number, itemDuration: number) {
+    if (event.button > 0) return;
+    const content = event.currentTarget.closest<HTMLElement>('.timeline-content');
+    const bounds = content?.getBoundingClientRect();
+    event.stopPropagation();
+    if (type === 'element') selectElement(id);
+    else {
+      const overlay = project.textOverlays.find((item) => item.id === id);
+      setSelectedTextOverlayId(id);
+      setActiveTool(overlay?.kind === 'caption' ? 'captions' : 'text');
+      setPreviewMode('timeline');
+    }
+    if (!bounds?.width) return;
+    const handle = event.target instanceof HTMLElement ? event.target.dataset.graphicTrim : undefined;
+    event.currentTarget.setPointerCapture?.(event.pointerId);
+    graphicDrag.current = { type, id, mode: handle === 'start' ? 'trim-start' : handle === 'end' ? 'trim-end' : 'move', originX: event.clientX, secondsPerPixel: duration / bounds.width, start, duration: itemDuration, origin: project, changed: false };
+  }
+  function moveGraphicDrag(event: ReactPointerEvent<HTMLDivElement>) {
+    const drag = graphicDrag.current;
+    if (!drag) return;
+    const fps = project.canvas.fps;
+    const delta = Math.round((event.clientX - drag.originX) * drag.secondsPerPixel * fps) / fps;
+    const minimum = 1 / fps;
+    let start = drag.start;
+    let length = drag.duration;
+    if (drag.mode === 'move') start = Math.max(0, drag.start + delta);
+    else if (drag.mode === 'trim-end') length = Math.max(minimum, drag.duration + delta);
+    else { const shift = Math.max(-drag.start, Math.min(drag.duration - minimum, delta)); start = drag.start + shift; length = drag.duration - shift; }
+    drag.changed = true;
+    const timing = { start, duration: length };
+    setProject(drag.type === 'element'
+      ? { ...drag.origin, elements: drag.origin.elements.map((item) => item.id === drag.id ? { ...item, ...timing } : item) }
+      : { ...drag.origin, textOverlays: drag.origin.textOverlays.map((item) => item.id === drag.id ? { ...item, ...timing } : item) });
+    setPlayhead(drag.mode === 'trim-end' ? start + length - minimum : start);
+    setSaved(false);
+  }
+  function endGraphicDrag() {
+    const drag = graphicDrag.current;
+    graphicDrag.current = null;
+    if (drag?.changed) { undoStack.current.push(drag.origin); redoStack.current = []; }
+  }
+  /** Removes the selected clip and closes the gap by pulling later clips on the same track left. */
+  function rippleDeleteSelectedClip() {
+    const clip = project.clips.find((item) => item.id === selectedClipId);
+    if (!clip) return;
+    const track = project.tracks.find((item) => item.id === clip.trackId);
+    if (track?.locked) { setNotice('Unlock the track before deleting its clips.'); return; }
+    const end = clip.start + clip.duration;
+    commit({ ...project, clips: project.clips.filter((item) => item.id !== clip.id).map((item) => item.trackId === clip.trackId && item.start >= end - 0.0001 ? { ...item, start: Math.max(0, item.start - clip.duration) } : item) });
+    setSelectedClipId(null); setPlaying(false); setPreviewMode('timeline'); setNotice('Clip removed and the gap closed.');
   }
   function updateClipVolume(value: number) {
     if (!selectedClip) return;
@@ -1426,10 +1673,14 @@ export default function App() {
     setExportProgress(0);
     setExportError('');
     try {
-      const blob = await renderProjectVideo(project, setExportProgress, controller.signal);
-      downloadExport(blob, exportFilename('webm'));
+      const pixels = project.canvas.width * project.canvas.height;
+      const bitsPerPixel = videoQuality === 'max' ? 0.2 : videoQuality === 'high' ? 0.12 : 0.07;
+      const videoBitsPerSecond = Math.round(Math.min(80_000_000, Math.max(1_000_000, pixels * project.canvas.fps * bitsPerPixel)));
+      const blob = await renderProjectVideo(project, setExportProgress, controller.signal, { format: videoFormat, videoBitsPerSecond });
+      const extension = blob.type?.startsWith('video/mp4') ? 'mp4' : videoFormat;
+      downloadExport(blob, exportFilename(extension));
       setExportOpen(false);
-      setNotice('Rendered video downloaded as WebM.');
+      setNotice(`Rendered video downloaded as ${extension === 'mp4' ? 'MP4' : 'WebM'}.`);
     } catch (error) {
       if (controller.signal.aborted) setExportError('Export cancelled.');
       else setExportError((error as Error).message);
@@ -1439,13 +1690,18 @@ export default function App() {
     }
   }
   async function startImageExport() {
-    if (!selectedAsset || selectedAsset.kind !== 'image') return;
+    const asset = selectedAsset?.kind === 'image' ? selectedAsset : project.assets.find((item) => project.imageLayers.some((layer) => layer.assetId === item.id)) ?? null;
+    if (!project.imageLayers.length && asset?.kind !== 'image') return;
     setExportingImage(true);
     try {
-      const blob = await renderEditedImage(selectedAsset, project);
-      const safeName = selectedAsset.name.replace(/\.[^.]+$/, '').replace(/[^a-zA-Z0-9_-]+/g, '-').replace(/^-|-$/g, '') || 'image';
-      downloadExport(blob, `${safeName}-edited.png`);
-      setNotice('Edited image downloaded as PNG at its original dimensions.');
+      const extension = imageExportType === 'image/jpeg' ? 'jpg' : imageExportType === 'image/webp' ? 'webp' : 'png';
+      const blob = await renderEditedImage(asset, project, imageExportType);
+      const composition = project.imageLayers.length > 0;
+      const safeName = (composition || !asset ? project.project.name : asset.name.replace(/\.[^.]+$/, '')).replace(/[^a-zA-Z0-9_-]+/g, '-').replace(/^-|-$/g, '') || 'image';
+      downloadExport(blob, `${safeName}-edited.${extension}`);
+      setNotice(composition
+        ? `Layered composition downloaded as ${extension.toUpperCase()} at ${project.canvas.width} × ${project.canvas.height}.`
+        : `Edited image downloaded as ${extension.toUpperCase()} at its original dimensions.`);
     } catch (error) {
       setNotice(`Image export failed: ${(error as Error).message}`);
     } finally {
@@ -1454,6 +1710,23 @@ export default function App() {
   }
 
   const toolTitle: Record<ToolId, string> = { media: 'Project media', image: 'Image layers', audio: 'Audio library', text: 'Typography', captions: 'Captions', elements: 'Elements', effects: 'Effects', transitions: 'Transitions', ai: 'AI studio' };
+
+  const graphicsTrackId = project.tracks.find((track) => track.kind === 'text')?.id;
+  const graphicItems = (() => {
+    const items = [
+      ...project.textOverlays.map((overlay) => ({ type: 'overlay' as const, id: overlay.id, start: overlay.start, duration: overlay.duration, label: overlay.text, tone: overlay.kind, selected: overlay.id === selectedTextOverlayId })),
+      ...project.elements.map((element) => ({ type: 'element' as const, id: element.id, start: element.start, duration: element.duration, label: element.sticker ? element.sticker.emoji : shapeLabels[element.shape!.kind], tone: 'element', selected: element.id === selectedElementId })),
+    ].sort((a, b) => a.start - b.start);
+    // Greedy interval packing so overlapping graphics stack into rows instead of hiding each other.
+    const rowEnds: number[] = [];
+    const placed = items.map((item) => {
+      let row = rowEnds.findIndex((end) => end <= item.start + 1e-6);
+      if (row < 0) { row = rowEnds.length; rowEnds.push(0); }
+      rowEnds[row] = item.start + item.duration;
+      return { ...item, row };
+    });
+    return { placed, rows: Math.max(1, rowEnds.length) };
+  })();
 
   if (adminPanelOpen && currentUser?.is_admin) return <AdminPanel email={currentUser.email} onBack={() => setAdminPanelOpen(false)} onSignOut={signOut}/>;
 
@@ -1488,7 +1761,7 @@ export default function App() {
     <section className="workspace">
       <nav className="tool-rail" aria-label="Creative tools">
         <div className="rail-top"><button className="rail-project" title="Project files"><FolderOpen size={17}/></button><span className="rail-separator"/></div>
-        {tools.map(({ id, label, icon: Icon }) => <button key={id} className={`tool-button ${activeTool === id ? 'selected' : ''}`} onClick={() => { setActiveTool(id); if (id === 'captions' || id === 'text' || id === 'transitions') setPreviewMode('timeline'); if (id === 'image' && !selectedImageLayerId) setSelectedImageLayerId(project.imageLayers.at(-1)?.id ?? null); }} aria-pressed={activeTool === id}><Icon size={18}/><span>{label}</span></button>)}
+        {tools.map(({ id, label, icon: Icon }) => <button key={id} className={`tool-button ${activeTool === id ? 'selected' : ''}`} onClick={() => { setActiveTool(id); if (id === 'captions' || id === 'text' || id === 'transitions' || id === 'elements') setPreviewMode('timeline'); if (id === 'image' && !selectedImageLayerId) setSelectedImageLayerId(project.imageLayers.at(-1)?.id ?? null); }} aria-pressed={activeTool === id}><Icon size={18}/><span>{label}</span></button>)}
         <div className="rail-bottom"><button className="tool-button" title="Settings"><Settings2 size={18}/><span>Settings</span></button></div>
       </nav>
 
@@ -1516,10 +1789,21 @@ export default function App() {
           </div>}
         </> : activeTool === 'image' ? <div className="image-studio-panel">
           <div className="effects-intro"><span className="eyebrow">EDITABLE COMPOSITION</span><p>Image layers stay separate in the project. Reorder, hide, transform, and blend them on the canvas. Select a layer, then use arrow keys to nudge it; hold Shift for larger steps.</p></div>
-          <div className="image-layer-toolbar"><strong>Layers · {project.imageLayers.length}</strong><button className="tool-chip" disabled={!selectedImageLayer} onClick={() => selectedImageLayer && duplicateImageLayer(selectedImageLayer.id)}><Copy size={13}/>Duplicate</button></div>
-          {!project.imageLayers.length ? <div className="effects-empty">Import an image from Media to start a layered composition.</div> : <div className="image-layer-list">
+          <div className="image-tool-picker" role="radiogroup" aria-label="Image tool">
+            {([['move', 'Move', 'V', Move], ['brush', 'Brush', 'B', Brush], ['eraser', 'Eraser', 'E', Eraser]] as const).map(([id, label, key, Icon]) => <button key={id} role="radio" aria-checked={imageTool === id} className={`tool-chip ${imageTool === id ? 'selected' : ''}`} title={`${label} (${key})`} onClick={() => setImageTool(id)}><Icon size={13}/>{label}</button>)}
+          </div>
+          {imageTool !== 'move' && <section className="brush-settings" aria-label="Brush settings">
+            <label>Size <output>{brush.size}px</output><input aria-label="Brush size" type="range" min="1" max="400" step="1" value={brush.size} onChange={(event) => setBrush({ ...brush, size: Number(event.target.value) })}/></label>
+            <label>Hardness <output>{Math.round(brush.hardness * 100)}%</output><input aria-label="Brush hardness" type="range" min="0" max="1" step="0.01" value={brush.hardness} onChange={(event) => setBrush({ ...brush, hardness: Number(event.target.value) })}/></label>
+            <label>Opacity <output>{Math.round(brush.opacity * 100)}%</output><input aria-label="Brush opacity" type="range" min="0.01" max="1" step="0.01" value={brush.opacity} onChange={(event) => setBrush({ ...brush, opacity: Number(event.target.value) })}/></label>
+            {imageTool === 'brush' && <label className="brush-color">Color<input aria-label="Brush color" type="color" value={brush.color} onChange={(event) => setBrush({ ...brush, color: event.target.value })}/></label>}
+            <small>{!selectedImageLayer ? 'Select or add a layer to paint on it.' : selectedImageLayer.shape || selectedImageLayer.text ? 'Shape and text layers are vectors. Rasterize the layer (in its properties) to paint on it.' : selectedImageLayer.locked ? 'Unlock the layer to paint on it.' : `Painting on “${selectedImageLayer.name}”. [ and ] change size; Ctrl+Z undoes a stroke.`}</small>
+          </section>}
+          <div className="image-layer-toolbar"><strong>Layers · {project.imageLayers.length}</strong><button className="tool-chip" onClick={() => void addPaintLayer()}><Plus size={13}/>New layer</button><button className="tool-chip" aria-label="Add shape layer" aria-expanded={shapePickerOpen} onClick={() => setShapePickerOpen((open) => !open)}><Shapes size={13}/>Shape</button><button className="tool-chip" aria-label="Add text layer" onClick={() => addVectorLayer({ text: defaultText(project.canvas.width) })}><Type size={13}/>Text</button><button className="tool-chip" disabled={!selectedImageLayer} onClick={() => selectedImageLayer && duplicateImageLayer(selectedImageLayer.id)}><Copy size={13}/>Duplicate</button></div>
+          {shapePickerOpen && <ShapePicker onPick={(kind) => addVectorLayer({ shape: defaultShape(kind, project.canvas.width) })} label={(kind) => `Add ${shapeLabels[kind]} layer`}/>}
+          {!project.imageLayers.length ? <div className="effects-empty">Import an image from Media, or add a blank, shape, or text layer, to start a layered composition.</div> : <div className="image-layer-list">
             {[...project.imageLayers].reverse().map((layer) => <div key={layer.id} className={`image-layer-row ${layer.id === selectedImageLayerId ? 'selected' : ''}`}>
-              <button className="image-layer-select" onClick={() => { setSelectedImageLayerId(layer.id); setSelectedAssetId(layer.assetId); setPreviewMode('asset'); }}><span className="image-layer-thumb"><Image size={14}/></span><span><strong>{layer.name}</strong><small>{project.assets.find((asset) => asset.id === layer.assetId)?.name ?? 'Missing image'}</small></span></button>
+              <button className="image-layer-select" onClick={() => { setSelectedImageLayerId(layer.id); setSelectedAssetId(layer.assetId); setPreviewMode('asset'); }}><span className="image-layer-thumb">{layer.shape ? <Shapes size={14}/> : layer.text ? <Type size={14}/> : <Image size={14}/>}</span><span><strong>{layer.name}</strong><small>{layer.shape ? 'Shape layer' : layer.text ? 'Text layer' : layer.paint ? 'Paint layer' : project.assets.find((asset) => asset.id === layer.assetId)?.name ?? 'Missing image'}</small></span></button>
               <button className="image-layer-icon" aria-label={`${layer.visible ? 'Hide' : 'Show'} ${layer.name}`} onClick={() => updateImageLayer(layer.id, { visible: !layer.visible })}>{layer.visible ? <Eye size={14}/> : <EyeOff size={14}/>}</button>
               <button className="image-layer-icon" aria-label={`${layer.locked ? 'Unlock' : 'Lock'} ${layer.name}`} onClick={() => updateImageLayer(layer.id, { locked: !layer.locked })}>{layer.locked ? <Lock size={14}/> : <Unlock size={14}/>}</button>
               <button className="image-layer-icon" aria-label={`Move ${layer.name} up`} onClick={() => reorderImageLayer(layer.id, 1)}><ArrowUp size={14}/></button>
@@ -1530,18 +1814,26 @@ export default function App() {
           {selectedImageLayer && <section className="image-layer-properties">
             <header><span>SELECTED LAYER</span><small>{selectedImageLayer.locked ? 'Locked' : 'Editable'}</small></header>
             <label className="image-layer-field">Layer name<input aria-label="Layer name" value={selectedImageLayer.name} onChange={(event) => updateImageLayer(selectedImageLayer.id, { name: event.target.value })}/></label>
+            {selectedImageLayer.shape && <ShapeStyleFields shape={selectedImageLayer.shape} disabled={selectedImageLayer.locked} onChange={(shape) => updateImageLayer(selectedImageLayer.id, { shape })}/>}
+            {selectedImageLayer.text && <TextSpecFields text={selectedImageLayer.text} fonts={FONT_FAMILIES} disabled={selectedImageLayer.locked} onChange={(text) => updateImageLayer(selectedImageLayer.id, { text })}/>}
+            {(selectedImageLayer.shape || selectedImageLayer.text) && <button className="tool-chip rasterize-button" disabled={selectedImageLayer.locked} onClick={() => void rasterizeLayer(selectedImageLayer.id)}>Rasterize layer (to paint on it)</button>}
             <div className="visual-transform-grid">
               <label>Position X (%)<input aria-label="Layer X" type="number" value={selectedImageLayer.x} disabled={selectedImageLayer.locked} onChange={(event) => updateImageLayer(selectedImageLayer.id, { x: event.currentTarget.valueAsNumber || 0 })}/></label>
               <label>Position Y (%)<input aria-label="Layer Y" type="number" value={selectedImageLayer.y} disabled={selectedImageLayer.locked} onChange={(event) => updateImageLayer(selectedImageLayer.id, { y: event.currentTarget.valueAsNumber || 0 })}/></label>
               <label>Scale (%)<input aria-label="Layer scale" type="number" min="10" max="500" value={Math.round(selectedImageLayer.scale * 100)} disabled={selectedImageLayer.locked} onChange={(event) => updateImageLayer(selectedImageLayer.id, { scale: event.currentTarget.valueAsNumber / 100 })}/></label>
               <label>Rotation<input aria-label="Layer rotation" type="number" value={selectedImageLayer.rotation} disabled={selectedImageLayer.locked} onChange={(event) => updateImageLayer(selectedImageLayer.id, { rotation: event.currentTarget.valueAsNumber })}/></label>
             </div>
-            <label className="image-layer-field">Blend mode<select aria-label="Blend mode" value={selectedImageLayer.blendMode} disabled={selectedImageLayer.locked} onChange={(event) => updateImageLayer(selectedImageLayer.id, { blendMode: event.currentTarget.value as ImageLayer['blendMode'] })}><option value="normal">Normal</option><option value="multiply">Multiply</option><option value="screen">Screen</option><option value="overlay">Overlay</option></select></label>
+            <label className="image-layer-field">Blend mode<select aria-label="Blend mode" value={selectedImageLayer.blendMode} disabled={selectedImageLayer.locked} onChange={(event) => updateImageLayer(selectedImageLayer.id, { blendMode: event.currentTarget.value as ImageLayer['blendMode'] })}>{BLEND_MODES.map((mode) => <option key={mode} value={mode}>{mode.split('-').map((part) => part[0].toUpperCase() + part.slice(1)).join(' ')}</option>)}</select></label>
+            <div className="image-flip-row"><button className={`tool-chip ${selectedImageLayer.flipX ? 'selected' : ''}`} aria-pressed={!!selectedImageLayer.flipX} disabled={selectedImageLayer.locked} onClick={() => updateImageLayer(selectedImageLayer.id, { flipX: !selectedImageLayer.flipX })}><FlipHorizontal2 size={13}/>Flip horizontal</button><button className={`tool-chip ${selectedImageLayer.flipY ? 'selected' : ''}`} aria-pressed={!!selectedImageLayer.flipY} disabled={selectedImageLayer.locked} onClick={() => updateImageLayer(selectedImageLayer.id, { flipY: !selectedImageLayer.flipY })}><FlipVertical2 size={13}/>Flip vertical</button></div>
             <label className="image-layer-field">Layer mask<select aria-label="Layer mask" value={selectedImageLayer.mask ?? 'none'} disabled={selectedImageLayer.locked} onChange={(event) => updateImageLayer(selectedImageLayer.id, { mask: event.currentTarget.value as ImageLayer['mask'] })}><option value="none">None</option><option value="ellipse">Ellipse</option></select></label>
             <label className="visual-opacity-label">Opacity <output>{Math.round(selectedImageLayer.opacity * 100)}%</output></label><input aria-label="Layer opacity" type="range" min="0" max="1" step="0.01" disabled={selectedImageLayer.locked} value={selectedImageLayer.opacity} onChange={(event) => updateImageLayer(selectedImageLayer.id, { opacity: Number(event.target.value) })}/>
             <div className="image-crop-heading">NON-DESTRUCTIVE CROP · %</div><div className="visual-transform-grid image-crop-grid">
               {([['cropLeft', 'Crop left'], ['cropTop', 'Crop top'], ['cropRight', 'Crop right'], ['cropBottom', 'Crop bottom']] as const).map(([edge, label]) => <label key={edge}>{label}<input aria-label={label} type="number" min="0" max="95" step="1" value={Math.round(selectedImageLayer[edge] * 100)} disabled={selectedImageLayer.locked} onChange={(event) => updateLayerCrop(selectedImageLayer.id, edge, event.currentTarget.valueAsNumber || 0)}/></label>)}
             </div>
+          </section>}
+          {project.imageLayers.length > 0 && <section className="image-export-row" aria-label="Export composition">
+            <select aria-label="Image export format" value={imageExportType} onChange={(event) => setImageExportType(event.target.value as ImageExportType)}><option value="image/png">PNG (transparent)</option><option value="image/jpeg">JPEG</option><option value="image/webp">WebP</option></select>
+            <button className="creative-primary" disabled={exportingImage} onClick={() => void startImageExport()}><Download size={14}/>{exportingImage ? 'Rendering…' : 'Export image'}</button>
           </section>}
         </div> : activeTool === 'audio' ? <div className="audio-editor-panel">
           <div className="effects-intro"><span className="eyebrow">CLIP MIXER</span><p>Set the level for an audio-track clip. Track mute is controlled from the timeline.</p></div>
@@ -1610,7 +1902,13 @@ export default function App() {
             onRemoveOverlay={removeTextOverlay}
             onSetPlayhead={(time) => { setPreviewMode('timeline'); setPlayhead(time); }}
             onTransitionChange={updateTransition}
+            onTransitionStyleChange={updateTransitionStyle}
           />
+          : activeTool === 'elements' ? <ElementsPanel elements={project.elements} selected={selectedElement} playhead={playhead}
+            onAddShape={(kind: ShapeKind) => addElement({ shape: defaultShape(kind, project.canvas.width) })}
+            onAddSticker={(emoji) => addElement({ sticker: { emoji, size: Math.round(project.canvas.width * 0.22) } })}
+            onSelect={(id) => { selectElement(id); const element = project.elements.find((item) => item.id === id); if (element && (playhead < element.start || playhead >= element.start + element.duration)) setPlayhead(element.start); }}
+            onUpdate={updateElement} onDuplicate={duplicateElement} onRemove={removeElement}/>
           : <div className="tool-empty"><span className="tool-empty-icon"><activeToolInfo.icon size={20}/></span><h2>{activeToolInfo.label} workspace</h2><p>Add media to your project to explore {activeToolInfo.label.toLowerCase()} tools.</p><button onClick={() => setActiveTool('media')}>Browse project media<ChevronDown size={13}/></button><div className="planned-note"><LockKeyhole size={13}/>More capabilities are on the roadmap</div></div>}
       </aside>
 
@@ -1621,12 +1919,21 @@ export default function App() {
           <div className="canvas-frame" style={{ aspectRatio: `${project.canvas.width} / ${project.canvas.height}`, transform: `scale(${canvasZoom})` }}>
             <div className="canvas-gradient" style={{ background: project.canvas.background }}>
               {activeTool === 'image' ? <div className="image-composition" aria-label="Layered image composition" onPointerMove={moveImageLayerResize} onPointerUp={finishImageLayerResize} onPointerCancel={finishImageLayerResize}>{project.imageLayers.map((layer, index) => {
+                if (!layer.visible) return null;
+                if (layer.shape || layer.text) {
+                  const vectorStyle = { zIndex: index, opacity: layer.opacity, mixBlendMode: layer.blendMode, clipPath: `inset(${layer.cropTop * 100}% ${layer.cropRight * 100}% ${layer.cropBottom * 100}% ${layer.cropLeft * 100}%)`, maskImage: layer.mask === 'ellipse' ? 'radial-gradient(ellipse, #000 69%, transparent 70%)' : undefined, WebkitMaskImage: layer.mask === 'ellipse' ? 'radial-gradient(ellipse, #000 69%, transparent 70%)' : undefined, transform: `translate(${layer.x}%, ${layer.y}%) rotate(${layer.rotation}deg) scale(${layer.scale * (layer.flipX ? -1 : 1)}, ${layer.scale * (layer.flipY ? -1 : 1)})`, touchAction: 'none' } as const;
+                  return <VectorLayerSvg key={layer.id} layer={layer} width={project.canvas.width} height={project.canvas.height} style={vectorStyle} onPointerDown={(event) => imageTool === 'move' && beginImageLayerDrag(event, layer)} onPointerMove={moveImageLayer} onPointerUp={finishImageLayerDrag}/>;
+                }
                 const asset = project.assets.find((item) => item.id === layer.assetId);
                 const url = mediaUrls[layer.assetId];
-                if (!layer.visible || !asset || !url) return null;
+                if (!asset || !url) return null;
                 const style = effectStyle(project.effects, asset.id, project.colorAdjustments[asset.id]);
-                return <img key={layer.id} alt={layer.name} src={url} draggable={false} onPointerDown={(event) => beginImageLayerDrag(event, layer)} onPointerMove={moveImageLayer} onPointerUp={finishImageLayerDrag} onPointerCancel={finishImageLayerDrag} style={{ zIndex: index, opacity: layer.opacity, mixBlendMode: layer.blendMode, filter: style.filter, clipPath: `inset(${layer.cropTop * 100}% ${layer.cropRight * 100}% ${layer.cropBottom * 100}% ${layer.cropLeft * 100}%)`, maskImage: layer.mask === 'ellipse' ? 'radial-gradient(ellipse, #000 69%, transparent 70%)' : undefined, WebkitMaskImage: layer.mask === 'ellipse' ? 'radial-gradient(ellipse, #000 69%, transparent 70%)' : undefined, transform: `translate(${layer.x}%, ${layer.y}%) rotate(${layer.rotation}deg) scale(${layer.scale})`, cursor: layer.locked ? 'default' : 'grab', touchAction: 'none' }} />;
-              })}{selectedImageLayer && selectedImageLayer.visible && !selectedImageLayer.locked && <div className="image-transform-box" role="group" aria-label={`Resize ${selectedImageLayer.name}`} style={{ transform: `translate(${selectedImageLayer.x}%, ${selectedImageLayer.y}%) rotate(${selectedImageLayer.rotation}deg) scale(${selectedImageLayer.scale})` }}><button type="button" className="image-transform-handle nw" aria-label="Resize layer from top left" onPointerDown={(event) => beginImageLayerResize(event, selectedImageLayer)}/><button type="button" className="image-transform-handle ne" aria-label="Resize layer from top right" onPointerDown={(event) => beginImageLayerResize(event, selectedImageLayer)}/><button type="button" className="image-transform-handle sw" aria-label="Resize layer from bottom left" onPointerDown={(event) => beginImageLayerResize(event, selectedImageLayer)}/><button type="button" className="image-transform-handle se" aria-label="Resize layer from bottom right" onPointerDown={(event) => beginImageLayerResize(event, selectedImageLayer)}/></div>}</div> : previewMode === 'timeline' ? <TimelineComposition items={activeTimelineItems} mediaUrls={mediaUrls} effects={project.effects} colorAdjustments={project.colorAdjustments} overlays={project.textOverlays} playhead={playhead} selectedOverlayId={selectedTextOverlayId} onSelectOverlay={setSelectedTextOverlayId} onMediaElement={setTimelineMediaElement} onMediaMetadata={updateClipDuration}/> : selectedAsset && mediaUrls[selectedAsset.id] ? <div className="media-preview">
+                const layerStyle = { zIndex: index, opacity: layer.opacity, mixBlendMode: layer.blendMode, filter: style.filter, clipPath: `inset(${layer.cropTop * 100}% ${layer.cropRight * 100}% ${layer.cropBottom * 100}% ${layer.cropLeft * 100}%)`, maskImage: layer.mask === 'ellipse' ? 'radial-gradient(ellipse, #000 69%, transparent 70%)' : undefined, WebkitMaskImage: layer.mask === 'ellipse' ? 'radial-gradient(ellipse, #000 69%, transparent 70%)' : undefined, transform: `translate(${layer.x}%, ${layer.y}%) rotate(${layer.rotation}deg) scale(${layer.scale * (layer.flipX ? -1 : 1)}, ${layer.scale * (layer.flipY ? -1 : 1)})`, touchAction: 'none' } as const;
+                if (imageTool !== 'move' && layer.id === selectedImageLayerId && !layer.locked) {
+                  return <PaintLayerCanvas key={layer.id} layer={layer} url={url} frameWidth={project.canvas.width} frameHeight={project.canvas.height} tool={imageTool} brush={brush} layerStyle={layerStyle} onCommit={(blob) => void applyLayerPixels(layer.id, blob)} onError={setNotice}/>;
+                }
+                return <img key={layer.id} alt={layer.name} src={url} draggable={false} onPointerDown={(event) => imageTool === 'move' && beginImageLayerDrag(event, layer)} onPointerMove={moveImageLayer} onPointerUp={finishImageLayerDrag} onPointerCancel={finishImageLayerDrag} style={{ ...layerStyle, cursor: layer.locked || imageTool !== 'move' ? 'default' : 'grab' }} />;
+              })}{imageTool === 'move' && selectedImageLayer && selectedImageLayer.visible && !selectedImageLayer.locked && <div className="image-transform-box" role="group" aria-label={`Resize ${selectedImageLayer.name}`} style={{ transform: `translate(${selectedImageLayer.x}%, ${selectedImageLayer.y}%) rotate(${selectedImageLayer.rotation}deg) scale(${selectedImageLayer.scale})` }}><button type="button" className="image-transform-handle nw" aria-label="Resize layer from top left" onPointerDown={(event) => beginImageLayerResize(event, selectedImageLayer)}/><button type="button" className="image-transform-handle ne" aria-label="Resize layer from top right" onPointerDown={(event) => beginImageLayerResize(event, selectedImageLayer)}/><button type="button" className="image-transform-handle sw" aria-label="Resize layer from bottom left" onPointerDown={(event) => beginImageLayerResize(event, selectedImageLayer)}/><button type="button" className="image-transform-handle se" aria-label="Resize layer from bottom right" onPointerDown={(event) => beginImageLayerResize(event, selectedImageLayer)}/></div>}</div> : previewMode === 'timeline' ? <TimelineComposition items={activeTimelineItems} mediaUrls={mediaUrls} effects={project.effects} colorAdjustments={project.colorAdjustments} overlays={project.textOverlays} playhead={playhead} selectedOverlayId={selectedTextOverlayId} onSelectOverlay={setSelectedTextOverlayId} onMediaElement={setTimelineMediaElement} onMediaMetadata={updateClipDuration} canvasWidth={project.canvas.width} canvasHeight={project.canvas.height} activeElements={project.elements.filter((element) => playhead >= element.start && playhead < element.start + element.duration).length}><ElementsLayer elements={project.elements} time={playhead} width={project.canvas.width} height={project.canvas.height} selectedId={selectedElementId} playing={playing} onSelect={selectElement} onLiveStart={beginLiveEdit} onLiveChange={liveUpdateElement} onLiveEnd={endLiveEdit}/></TimelineComposition> : selectedAsset && mediaUrls[selectedAsset.id] ? <div className="media-preview">
                 {selectedAsset.kind === 'video' ? <video src={mediaUrls[selectedAsset.id]} style={{ filter: previewEffect.filter }} playsInline controls/> : selectedAsset.kind === 'image' ? <img src={mediaUrls[selectedAsset.id]} alt={selectedAsset.name} style={{ filter: previewEffect.filter }}/> : <div className="audio-preview"><div className="audio-preview-icon"><AudioLines size={25}/></div><strong>{selectedAsset.name}</strong><span>Audio preview</span><audio src={mediaUrls[selectedAsset.id]} controls/></div>}
                 {selectedAsset.kind !== 'audio' && previewEffect.vignette > 0 && <div className="preview-vignette" style={{ background: `radial-gradient(ellipse at center, transparent 38%, rgba(0,0,0,${previewEffect.vignette * 0.78}) 100%)` }}/>}
               </div> : <><div className="canvas-glow one"/><div className="canvas-glow two"/><div className="canvas-center"><div className="center-mark"><Clapperboard size={21}/></div><span className="canvas-overline">{selectedAsset ? 'MEDIA PREVIEW' : 'YOUR NEXT STORY'}</span><strong>{selectedAsset ? selectedAsset.name : <>Make room<br/>for the <em>moment.</em></>}</strong><span className="canvas-caption">{selectedAsset ? loadingAssetId === selectedAsset.id ? 'Restoring media…' : 'Media preview is unavailable on this device.' : 'A new canvas is a blank invitation.'}</span></div></>}
@@ -1638,7 +1945,7 @@ export default function App() {
         </div>
         <div className="transport"><div className="transport-left"><button className="icon-button" title="Go to start" aria-label="Go to start" onClick={() => { setPlaying(false); setPreviewMode('timeline'); setPlayhead(0); }}><span className="skip-start">|◀</span></button><button className="play-button" title="Play / pause · Space" aria-label="Play / pause · Space" onClick={togglePlayback}>{playing ? <Pause size={16} fill="currentColor"/> : <Play size={16} fill="currentColor"/>}</button><button className="icon-button" title="Step forward" aria-label="Step forward" onClick={() => { setPlaying(false); setPreviewMode('timeline'); setPlayhead((time) => Math.min(sequenceDuration, time + 1 / project.canvas.fps)); }}><span className="skip-next">▶|</span></button><span className="transport-time"><strong>{formatTime(playhead)}</strong><span> / {formatTime(sequenceDuration || duration)}</span></span></div><div className="transport-right"><button className="icon-button" title={previewMuted ? 'Unmute preview' : 'Mute preview'} aria-label={previewMuted ? 'Unmute preview' : 'Mute preview'} aria-pressed={previewMuted} onClick={() => setPreviewMuted((muted) => !muted)}><Volume2 size={15} opacity={previewMuted ? .45 : 1}/></button><span className="toolbar-separator"/><button className="icon-button" title="Playback quality"><Gauge size={15}/></button><button className="quality-label">Full quality <ChevronDown size={12}/></button></div></div>
         <section className="timeline">
-          <div className="timeline-header"><div className="timeline-title"><span className="eyebrow">SEQUENCE</span><strong>Timeline</strong><span className="timeline-pill">{project.tracks.length} tracks</span></div><div className="timeline-actions">{selectedClip && <><button className="tool-chip" onClick={splitSelectedClip}><Scissors size={14}/>Split</button><button className="icon-button tiny" title="Duplicate clip · Ctrl D" onClick={duplicateSelectedClip}><Copy size={14}/></button><button className="icon-button tiny" title="Delete clip" onClick={deleteSelectedClip}><Trash2 size={14}/></button></>}<button className={`tool-chip ${timelineSnapEnabled ? 'selected' : ''}`} aria-pressed={timelineSnapEnabled} title="Snap clips to nearby clip edges and playhead" onClick={() => setTimelineSnapEnabled((enabled) => !enabled)}><Magnet size={14}/>Snap</button><button className="icon-button tiny" title="Timeline settings"><Settings2 size={15}/></button><span className="toolbar-separator"/><button className="icon-button tiny" onClick={() => setTimelineZoom((value) => Math.max(0.5, value - 0.1))} title="Zoom out timeline"><ZoomOut size={15}/></button><button className="icon-button tiny" onClick={() => setTimelineZoom((value) => Math.min(1.5, value + 0.1))} title="Zoom in timeline"><ZoomIn size={15}/></button></div></div>
+          <div className="timeline-header"><div className="timeline-title"><span className="eyebrow">SEQUENCE</span><strong>Timeline</strong><span className="timeline-pill">{project.tracks.length} tracks</span></div><div className="timeline-actions">{selectedClip && <><button className="tool-chip" onClick={splitSelectedClip}><Scissors size={14}/>Split</button><button className="icon-button tiny" title="Duplicate clip · Ctrl D" onClick={duplicateSelectedClip}><Copy size={14}/></button><button className="icon-button tiny" title="Delete clip · Delete" onClick={deleteSelectedClip}><Trash2 size={14}/></button><button className="tool-chip" title="Delete clip and close the gap · Shift Delete" onClick={rippleDeleteSelectedClip}>Ripple delete</button></>}<button className={`tool-chip ${timelineSnapEnabled ? 'selected' : ''}`} aria-pressed={timelineSnapEnabled} title="Snap clips to nearby clip edges and playhead" onClick={() => setTimelineSnapEnabled((enabled) => !enabled)}><Magnet size={14}/>Snap</button><button className="icon-button tiny" title="Timeline settings"><Settings2 size={15}/></button><span className="toolbar-separator"/><button className="icon-button tiny" onClick={() => setTimelineZoom((value) => Math.max(0.5, Math.round((value / 1.25) * 100) / 100))} title="Zoom out timeline"><ZoomOut size={15}/></button><button className="icon-button tiny" onClick={() => setTimelineZoom((value) => Math.min(8, Math.round((value * 1.25) * 100) / 100))} title="Zoom in timeline"><ZoomIn size={15}/></button></div></div>
           <div className="track-type-actions" aria-label="Add track">
             <button onClick={() => addTrack('video')}><Film size={13}/>Add video track</button>
             <button onClick={() => addTrack('audio')}><Music2 size={13}/>Add audio track</button>
@@ -1655,7 +1962,7 @@ export default function App() {
             </form>)}
           </div>}
           <div className="timeline-body"><div className="track-labels"><div className="ruler-spacer"><button title="Add track" onClick={() => addTrack('video')}><Plus size={15}/></button></div>{project.tracks.map((track, index) => <div className="track-label" key={track.id}><span className="track-color" style={{ background: track.color }}/><span className="track-name">{track.name}</span><button title={track.kind === 'audio' ? 'Mute track' : 'Hide track'} onClick={() => commit({ ...project, tracks: project.tracks.map((item, i) => i === index ? { ...item, [item.kind === 'audio' ? 'muted' : 'hidden']: !item[item.kind === 'audio' ? 'muted' : 'hidden'] } : item) })}>{track.kind === 'audio' ? <Volume2 size={13} opacity={track.muted ? .4 : 1}/> : <Square size={12} opacity={track.hidden ? .4 : 1}/>}</button><button title="Lock track" onClick={() => commit({ ...project, tracks: project.tracks.map((item, i) => i === index ? { ...item, locked: !item.locked } : item) })}><LockKeyhole size={12} opacity={track.locked ? 1 : .5}/></button></div>)}</div>
-            <div className="timeline-scroll"><div className="timeline-content" style={{ width: `${100 * timelineZoom}%`, minWidth: `${450 * timelineZoom}px` }} onClick={(event) => { const bounds = event.currentTarget.getBoundingClientRect(); setPreviewMode('timeline'); setPlayhead(Math.max(0, Math.min(duration, (event.clientX - bounds.left) / bounds.width * duration))); }}><div className="ruler">{rulerMarks.map((mark) => <div key={mark} className="ruler-mark" style={{ left: `${mark / duration * 100}%` }}><i/><span>{formatTime(mark)}</span></div>)}</div>{project.tracks.map((track) => <div className="track-lane" data-track-id={track.id} key={track.id}><div className="lane-grid"/>{project.clips.filter((clip) => clip.trackId === track.id).map((clip) => { const asset = project.assets.find((item) => item.id === clip.assetId); if (!asset) return null; return <button className={`clip ${clip.id === selectedClipId ? 'clip-selected' : ''}`} key={clip.id} disabled={track.locked} style={{ left: `${clip.start / duration * 100}%`, width: `${Math.max(8, clip.duration / duration * 100)}%`, borderColor: `${track.color}77`, background: `linear-gradient(100deg, ${track.color}38, ${track.color}20)` }} onPointerDown={(event) => startTimelineDrag(event, clip)} onClick={(event) => { event.stopPropagation(); setPlaying(false); setPreviewMode('timeline'); setSelectedClipId(clip.id); setSelectedAssetId(asset.id); setPlayhead(clip.start); setNotice(`${asset.name} selected.`); }}><span className="clip-trim-handle" data-trim-handle="start" role="slider" aria-label={`Trim start of ${asset.name}`} aria-valuemin={0} aria-valuenow={clip.start}/><span className="clip-grip"/><span className="clip-icon">{asset.kind === 'audio' ? <AudioLines size={13}/> : <Film size={13}/>}</span><span className="clip-name">{asset.name}</span>{track.kind === 'audio' && asset.kind === 'audio' && <TimelineClipWaveform waveform={audioWaveforms[asset.id]} clip={clip} assetName={asset.name}/>}<span className="clip-grip end"/><span className="clip-trim-handle end" data-trim-handle="end" role="slider" aria-label={`Trim end of ${asset.name}`} aria-valuemin={0} aria-valuenow={clip.duration}/></button>; })}</div>)}<div className="playhead" style={{ left: `${playhead / duration * 100}%` }}><i/></div></div><button className="timeline-add-track" onClick={() => addTrack('video')}><Plus size={14}/></button></div></div>
+            <div className="timeline-scroll"><div className="timeline-content" style={{ width: `${100 * timelineZoom}%`, minWidth: `${450 * timelineZoom}px` }} onClick={(event) => { const bounds = event.currentTarget.getBoundingClientRect(); setPreviewMode('timeline'); setPlayhead(Math.max(0, Math.min(duration, (event.clientX - bounds.left) / bounds.width * duration))); }}><div className="ruler">{rulerMarks.map((mark) => <div key={mark} className="ruler-mark" style={{ left: `${mark / duration * 100}%` }}><i/><span>{formatTime(mark)}</span></div>)}</div>{project.tracks.map((track) => <div className="track-lane" data-track-id={track.id} key={track.id}><div className="lane-grid"/>{track.id === graphicsTrackId && graphicItems.placed.map((item) => <div key={item.id} role="button" tabIndex={0} aria-label={`${item.type === 'element' ? 'Element' : item.tone === 'caption' ? 'Caption' : 'Title'} ${item.label}`} className={`graphic-block ${item.tone} ${item.selected ? 'selected' : ''}`} style={{ left: `${item.start / duration * 100}%`, width: `${Math.max(0.6, item.duration / duration * 100)}%`, top: `${item.row / graphicItems.rows * 100}%`, height: `${100 / graphicItems.rows}%` }} onClick={(event) => event.stopPropagation()} onPointerDown={(event) => beginGraphicDrag(event, item.type, item.id, item.start, item.duration)} onPointerMove={moveGraphicDrag} onPointerUp={endGraphicDrag} onPointerCancel={endGraphicDrag}><span className="graphic-trim" data-graphic-trim="start"/><span className="graphic-label">{item.label}</span><span className="graphic-trim end" data-graphic-trim="end"/></div>)}{project.clips.filter((clip) => clip.trackId === track.id).map((clip) => { const asset = project.assets.find((item) => item.id === clip.assetId); if (!asset) return null; return <button className={`clip ${clip.id === selectedClipId ? 'clip-selected' : ''}`} key={clip.id} disabled={track.locked} style={{ left: `${clip.start / duration * 100}%`, width: `${Math.max(8, clip.duration / duration * 100)}%`, borderColor: `${track.color}77`, background: `linear-gradient(100deg, ${track.color}38, ${track.color}20)` }} onPointerDown={(event) => startTimelineDrag(event, clip)} onClick={(event) => { event.stopPropagation(); setPlaying(false); setPreviewMode('timeline'); setSelectedClipId(clip.id); setSelectedAssetId(asset.id); setPlayhead(clip.start); setNotice(`${asset.name} selected.`); }}><span className="clip-trim-handle" data-trim-handle="start" role="slider" aria-label={`Trim start of ${asset.name}`} aria-valuemin={0} aria-valuenow={clip.start}/><span className="clip-grip"/><span className="clip-icon">{asset.kind === 'audio' ? <AudioLines size={13}/> : <Film size={13}/>}</span><span className="clip-name">{asset.name}</span>{track.kind === 'audio' && asset.kind === 'audio' && <TimelineClipWaveform waveform={audioWaveforms[asset.id]} clip={clip} assetName={asset.name}/>}<span className="clip-grip end"/><span className="clip-trim-handle end" data-trim-handle="end" role="slider" aria-label={`Trim end of ${asset.name}`} aria-valuemin={0} aria-valuenow={clip.duration}/></button>; })}</div>)}<div className="playhead" style={{ left: `${playhead / duration * 100}%` }}><i/></div></div><button className="timeline-add-track" onClick={() => addTrack('video')}><Plus size={14}/></button></div></div>
             <div className="timeline-footer"><span><Command size={12}/> Click timeline to move playhead</span><span>Snapping <i className="toggle-on"/></span><button onClick={saveDraft}><Cloud size={13}/>Save draft</button></div>
           </section>
       </section>
@@ -1694,17 +2001,27 @@ export default function App() {
         <div className="inspector-bottom"><button><CircleHelp size={14}/>Inspector guide</button><span>⌘ /</span></div>
       </aside>
     </section>
-    <footer className="statusbar"><div><span className="status-online"/>Workspace ready</div><span>Frameforge Studio <i>·</i> Draft 1.0</span><button onClick={() => setNotice('Keyboard shortcuts: Space play/pause · ⌘Z undo · ⌘⇧Z redo · ⌘S save')}><CircleHelp size={13}/>Shortcuts</button></footer>
+    <footer className="statusbar"><div><span className="status-online"/>Workspace ready</div><span>Frameforge Studio <i>·</i> Draft 1.0</span><button onClick={() => setNotice('Shortcuts: Space play/pause · S split · Delete remove · Shift+Delete ripple delete · Ctrl+D duplicate · Ctrl+Z / Ctrl+Shift+Z undo/redo · Ctrl+S save · Image Studio: V move, B brush, E eraser, [ ] brush size, arrows nudge')}><CircleHelp size={13}/>Shortcuts</button></footer>
     {exportOpen && <div className="export-backdrop" role="presentation" onMouseDown={(event) => { if (!exporting && event.target === event.currentTarget) setExportOpen(false); }}>
       <section className="export-modal" role="dialog" aria-modal="true" aria-labelledby="export-title">
         <button className="modal-close" aria-label="Close export" disabled={exporting} onClick={() => setExportOpen(false)}>×</button>
         <div className="modal-mark"><Download size={18}/></div><span className="eyebrow">LOCAL EXPORT</span><h2 id="export-title">Export your project</h2>
-        <p className="modal-description">Render the timeline to a WebM video in your browser, or download the editable project document.</p>
-        <button className="modal-submit" onClick={() => void startVideoExport()} disabled={exporting}>{exporting ? `Rendering video · ${Math.round(exportProgress * 100)}%` : 'Render video (.webm)'}</button>
+        <p className="modal-description">Render the timeline to a video file in your browser, or download the editable project document.</p>
+        <div className="export-options">
+          <label>Format<select aria-label="Video format" value={videoFormat} disabled={exporting} onChange={(event) => setVideoFormat(event.target.value as VideoExportFormat)}>
+            <option value="mp4" disabled={!videoFormats.includes('mp4')}>MP4 (H.264){videoFormats.includes('mp4') ? '' : ' · not supported by this browser'}</option>
+            <option value="webm" disabled={!videoFormats.includes('webm')}>WebM (VP9/VP8)</option>
+          </select></label>
+          <label>Quality<select aria-label="Video quality" value={videoQuality} disabled={exporting} onChange={(event) => setVideoQuality(event.target.value as typeof videoQuality)}>
+            <option value="standard">Standard · smaller file</option><option value="high">High</option><option value="max">Maximum</option>
+          </select></label>
+          <span>{project.canvas.width} × {project.canvas.height} · {project.canvas.fps} fps</span>
+        </div>
+        <button className="modal-submit" onClick={() => void startVideoExport()} disabled={exporting}>{exporting ? `Rendering video · ${Math.round(exportProgress * 100)}%` : `Render video (.${videoFormat})`}</button>
         <button className="modal-secondary" onClick={downloadProjectFile} disabled={exporting}>Download editable project (.frameforge.json)</button>
         {exporting && <div className="export-progress" aria-label="Export progress"><div><i style={{ width: `${Math.round(exportProgress * 100)}%` }}/></div><span>{Math.round(exportProgress * 100)}%</span><button className="modal-secondary" onClick={() => exportAbort.current?.abort()}>Cancel render</button></div>}
         {exportError && <p className="export-error" role="alert">{exportError}</p>}
-        <p className="export-note">WebM rendering runs in real time and includes timeline video, images, audio, text overlays, fades, and supported effects. AI generation requires an external provider and is not included.</p>
+        <p className="export-note">Rendering runs in real time (a 30-second edit takes about 30 seconds) and includes timeline video, images, audio, text with animations, transitions, and effects. Keep this tab visible while rendering.</p>
       </section>
     </div>}
     {accountOpen && <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) { setAccountOpen(false); setOrganizationRequestOpen(false); setSupportTicketOpen(false); } }}><section className={`account-modal ${organizationRequestOpen || supportTicketOpen ? 'account-modal-request' : ''}`} role="dialog" aria-modal="true" aria-labelledby="account-title"><button className="modal-close" aria-label="Close" onClick={() => { setAccountOpen(false); setOrganizationRequestOpen(false); setSupportTicketOpen(false); }}>×</button><div className="modal-mark"><Clapperboard size={18}/></div><span className="eyebrow">FRAMEFORGE ACCOUNT</span><h2 id="account-title">{organizationRequestOpen ? 'Organisation request' : supportTicketOpen ? 'Contact support' : currentUser ? 'Your workspace' : authMode === 'login' ? 'Welcome back' : 'Create your account'}</h2>{currentUser ? organizationRequestOpen ? <OrganizationRequestForm/> : supportTicketOpen ? <SupportTicketForm/> : <><p className="modal-description">Signed in as <strong>{currentUser.email}</strong>. Your project can sync to your account.</p><button className="modal-submit" onClick={saveDraft}>Sync this project</button><button className="modal-secondary" onClick={() => setOrganizationRequestOpen(true)}>Request an organisation</button><button className="modal-secondary" onClick={() => setSupportTicketOpen(true)}>Contact support</button><button className="modal-secondary" onClick={signOut}>Sign out</button></> : <form onSubmit={submitAuth}><p className="modal-description">Sign in to sync your project. Your local draft stays on this device.</p><label>Email address<input type="email" autoComplete="email" required value={email} onChange={(event) => setEmail(event.target.value)} placeholder="you@example.com"/></label><label>Password<input type="password" autoComplete={authMode === 'login' ? 'current-password' : 'new-password'} required minLength={10} maxLength={128} value={password} onChange={(event) => setPassword(event.target.value)} placeholder="At least 10 characters"/></label>{authError && <p className="auth-error" role="alert">{authError}</p>}<button className="modal-submit" disabled={authBusy}>{authBusy ? 'Connecting…' : authMode === 'login' ? 'Sign in and sync' : 'Create account'}</button><button type="button" className="modal-secondary" onClick={() => { setAuthError(''); setAuthMode(authMode === 'login' ? 'register' : 'login'); }}>{authMode === 'login' ? 'New to Frameforge? Create account' : 'Already have an account? Sign in'}</button></form>}</section></div>}

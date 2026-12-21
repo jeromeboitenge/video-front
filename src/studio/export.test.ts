@@ -29,7 +29,8 @@ describe('video export plan', () => {
     expect(context.translate).toHaveBeenCalledWith(540 + 108, 960 - 96);
     expect(context.rotate).toHaveBeenCalledWith(15 * Math.PI / 180);
     expect(context.scale).toHaveBeenCalledWith(1.2, 1.2);
-    expect(context.rect).toHaveBeenCalledWith(108, 0, 972, 1920);
+    // Crop is measured from the layer box edge; the context origin is the frame centre.
+    expect(context.rect).toHaveBeenCalledWith(-432, -960, 972, 1920);
     expect(context.clip).toHaveBeenCalledOnce();
     expect(drawImage).toHaveBeenCalled();
     vi.unstubAllGlobals();
@@ -123,7 +124,7 @@ describe('video export plan', () => {
   });
 
   it('fails with a clear message when the timeline is empty', () => {
-    expect(() => createExportPlan(makeProject())).toThrow('Add a timeline clip, title, or caption before exporting.');
+    expect(() => createExportPlan(makeProject())).toThrow('Add a timeline clip, title, caption, or element before exporting.');
   });
 
   it('uses clip volume for export while honoring track mute', () => {

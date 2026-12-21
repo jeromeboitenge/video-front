@@ -1,11 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react';
-import { ArrowDown, ArrowUp, AudioLines, Brush, Eraser, FlipHorizontal2, FlipVertical2, Move, Building2, Captions, ChevronDown, CircleHelp, Clapperboard, Cloud, Command, Copy, Download, Eye, EyeOff, Film, FolderOpen, Frame, Gauge, Image, Layers3, Lock, LockKeyhole, Magnet, Maximize2, MoreHorizontal, Music2, PanelLeftClose, Pause, Pencil, Play, Plus, Redo2, Scissors, Settings2, Shapes, Sparkles, Square, Trash2, Type, Undo2, Unlock, Upload, Volume2, WandSparkles, ZoomIn, ZoomOut } from 'lucide-react';
+import { ArrowDown, ArrowLeftRight, ArrowUp, AudioLines, Blend, Brush, CircleDashed, Hand, Lasso, PaintBucket, Pipette, RotateCcw, SquareDashed, Wand, Eraser, FlipHorizontal2, FlipVertical2, Move, Building2, Captions, ChevronDown, CircleHelp, Clapperboard, Cloud, Command, Copy, Download, Eye, EyeOff, Film, FolderOpen, Frame, Gauge, Image, Layers3, Lock, LockKeyhole, Magnet, Maximize2, MoreHorizontal, Music2, PanelLeftClose, Pause, Pencil, Play, Plus, Redo2, Scissors, Settings2, Shapes, Sparkles, Square, Trash2, Type, Undo2, Unlock, Upload, Volume2, WandSparkles, ZoomIn, ZoomOut } from 'lucide-react';
 import { BLEND_MODES, CANVAS_PRESETS, FONT_FAMILIES, type ShapeKind, type TimelineElement, clipDurationAtSpeed, clipSourceTimeAt, clipTransformAt, clipTransformStyle, formatTime, FRAME_RATE_PRESETS, makeProject, MAX_CANVAS_DIMENSION, MAX_CANVAS_PIXELS, MAX_CLIP_SPEED, MIN_CLIP_SPEED, parseProjectDocument, type ClipKeyframe, type ImageLayer, type TransitionStyle, type MediaAsset, type ProjectDocument, type TextOverlay, type TimelineClip, type ToolId, type Track } from './model';
 import { defaultColorAdjustment, effectRegistry, effectStyle, type AppliedEffect, type ColorAdjustment, type EffectId } from './effects';
 import { audioGainAt, renderEditedImage, renderProjectVideo, supportedVideoFormats, type ImageExportType, type VideoExportFormat } from './export';
 import { clipMotionAt, clipMotionStyle, textMotionAt } from './motion';
 import { createBlankLayerBlob, defaultBrush, type BrushSettings } from './paint';
 import { PaintLayerCanvas } from './PaintLayerCanvas';
+import { ImageToolSurface, SelectionOutline, type SurfaceTool } from './ImageToolSurface';
+import { LayerAdjustFields, LayerStyleFields } from './LayerFxPanel';
+import { hasLayerFx, layerFilter } from './layerStyle';
+import { apply as applyAffine, bucketFill, canvasBlob, clearPixels, combineMasks, copyPixels, drawGradient, fillPixels, floodRegion, fullMask, invert as invertAffine, invertMask, layerImageToFrame, loadCanvas, maskBounds, maskFromShape, maskToImageSpace, regionToFrameMask, rgbToHex, type SelectionMode, type SelectionShape } from './raster';
 import { defaultShape, defaultText, drawVectorLayer, shapeLabels } from './elements';
 import { ElementsLayer, ElementsPanel, ShapePicker, ShapeStyleFields, TextSpecFields, VectorLayerSvg } from './ElementsView';
 import { ApiError, authenticate, createCloudProjectVersion, deleteCloudMedia, deleteCloudProject, getCloudMediaContent, getCloudProject, getCurrentUser, listCloudMedia, listCloudProjectVersions, listCloudProjects, restoreCloudProjectVersion, saveCloudProject, uploadCloudMedia, type CloudMedia, type CloudProject, type CloudProjectVersion } from './api';
@@ -165,7 +169,16 @@ export default function App() {
   const [cloudMediaReload, setCloudMediaReload] = useState(0);
   const [addingCloudMediaId, setAddingCloudMediaId] = useState('');
   const [selectedImageLayerId, setSelectedImageLayerId] = useState<string | null>(null);
-  const [imageTool, setImageTool] = useState<'move' | 'brush' | 'eraser'>('move');
+  const [imageTool, setImageTool] = useState<'move' | 'brush' | 'eraser' | SurfaceTool>('move');
+  const [selection, setSelection] = useState<HTMLCanvasElement | null>(null);
+  const [backgroundColor, setBackgroundColor] = useState('#ffffff');
+  const [fillTolerance, setFillTolerance] = useState(32);
+  const [fillContiguous, setFillContiguous] = useState(true);
+  const [gradientKind, setGradientKind] = useState<'linear' | 'radial'>('linear');
+  const [canvasPan, setCanvasPan] = useState({ x: 0, y: 0 });
+  const [compositionWidth, setCompositionWidth] = useState(320);
+  const compositionRef = useRef<HTMLDivElement | null>(null);
+  const [pixelBusy, setPixelBusy] = useState(false);
   const [selectedElementId, setSelectedElementId] = useState<string | null>(null);
   const [shapePickerOpen, setShapePickerOpen] = useState(false);
   const liveEditOrigin = useRef<ProjectDocument | null>(null);
@@ -294,6 +307,21 @@ export default function App() {
   }, []);
 
   useEffect(() => { playheadRef.current = playhead; }, [playhead]);
+  useEffect(() => { setSelection(null); }, [project.canvas.width, project.canvas.height]);
+  // Undo/redo can remove the selected layer; like Photoshop, fall back to the top remaining layer.
+  useEffect(() => {
+    if (selectedImageLayerId && !project.imageLayers.some((layer) => layer.id === selectedImageLayerId)) setSelectedImageLayerId(project.imageLayers.at(-1)?.id ?? null);
+  }, [project.imageLayers, selectedImageLayerId]);
+  useEffect(() => {
+    const element = compositionRef.current;
+    if (!element) return;
+    const measure = () => setCompositionWidth(element.clientWidth || 320);
+    measure();
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [activeTool, canvasZoom]);
 
   useEffect(() => {
     const onPointerMove = (event: PointerEvent) => {
@@ -604,6 +632,7 @@ export default function App() {
   useEffect(() => {
     if (adminPanelOpen) return;
     const onKey = (event: KeyboardEvent) => {
+      if (activeTool === 'image' && handleImageShortcut(event)) return;
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'z') { event.preventDefault(); event.shiftKey ? redo() : undo(); }
       else if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 's') { event.preventDefault(); saveDraft(); }
       else if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'd') {
@@ -629,11 +658,7 @@ export default function App() {
         const [dx, dy] = event.key === 'ArrowLeft' ? [-step, 0] : event.key === 'ArrowRight' ? [step, 0] : event.key === 'ArrowUp' ? [0, -step] : [0, step];
         updateElement({ ...selectedElement, x: selectedElement.x + dx / project.canvas.width, y: selectedElement.y + dy / project.canvas.height });
       }
-      else if (activeTool === 'image' && !event.ctrlKey && !event.metaKey && ['v', 'b', 'e'].includes(event.key.toLowerCase())
-        && !(event.target instanceof HTMLInputElement) && !(event.target instanceof HTMLTextAreaElement) && !(event.target instanceof HTMLSelectElement)) {
-        setImageTool(event.key.toLowerCase() === 'b' ? 'brush' : event.key.toLowerCase() === 'e' ? 'eraser' : 'move');
-      }
-      else if (activeTool === 'image' && imageTool !== 'move' && (event.key === '[' || event.key === ']')
+      else if (activeTool === 'image' && (imageTool === 'brush' || imageTool === 'eraser') && (event.key === '[' || event.key === ']')
         && !(event.target instanceof HTMLInputElement) && !(event.target instanceof HTMLTextAreaElement)) {
         setBrush((value) => ({ ...value, size: Math.max(1, Math.min(400, Math.round(value.size * (event.key === ']' ? 1.2 : 1 / 1.2)))) }));
       }
@@ -720,6 +745,136 @@ export default function App() {
   function deleteImageLayer(layerId: string) {
     commit({ ...project, imageLayers: project.imageLayers.filter((layer) => layer.id !== layerId) });
     if (selectedImageLayerId === layerId) setSelectedImageLayerId(null);
+  }
+  /** Photoshop keyboard shortcuts for Image Studio. Returns true when the key was handled. */
+  function handleImageShortcut(event: KeyboardEvent): boolean {
+    const typing = event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement || event.target instanceof HTMLSelectElement;
+    if (typing) return false;
+    const key = event.key.toLowerCase();
+    const command = event.ctrlKey || event.metaKey;
+    const run = (action: () => void) => { event.preventDefault(); action(); return true; };
+    if (command && key === 'a') return run(() => setSelection(fullMask(project.canvas.width, project.canvas.height)));
+    if (command && key === 'd') return run(() => setSelection(null));
+    if (command && event.shiftKey && key === 'i') return run(() => invertSelection());
+    if (command && key === 'j') return run(() => selection ? void layerViaCopy() : selectedImageLayerId && duplicateImageLayer(selectedImageLayerId));
+    if (command && (key === '=' || key === '+')) return run(() => setCanvasZoom((value) => Math.min(4, Math.round(value * 1.25 * 100) / 100)));
+    if (command && key === '-') return run(() => setCanvasZoom((value) => Math.max(0.25, Math.round(value / 1.25 * 100) / 100)));
+    if (command && key === '0') return run(() => { setCanvasZoom(1); setCanvasPan({ x: 0, y: 0 }); });
+    if (event.key === 'Backspace' && (event.altKey || command)) return run(() => void editLayerPixels((canvas, mask) => fillPixels(canvas, event.altKey ? brush.color : backgroundColor, mask), 'Filled'));
+    if ((event.key === 'Delete' || event.key === 'Backspace') && selection) return run(() => void editLayerPixels((canvas, mask) => clearPixels(canvas, mask), 'Cleared selected pixels'));
+    if (command || event.altKey) return false;
+    const tools: Record<string, typeof imageTool> = { v: 'move', m: event.shiftKey ? 'ellipse' : 'marquee', l: 'lasso', w: 'wand', b: 'brush', e: 'eraser', g: event.shiftKey ? 'gradient' : 'bucket', i: 'eyedropper', h: 'hand' };
+    if (tools[key]) return run(() => setImageTool(tools[key]));
+    if (key === 'x') return run(() => { setBrush((value) => ({ ...value, color: backgroundColor })); setBackgroundColor(brush.color); });
+    if (key === 'd') return run(() => { setBrush((value) => ({ ...value, color: '#000000' })); setBackgroundColor('#ffffff'); });
+    return false;
+  }
+  /** The selected layer when it can take pixel edits, with a reason when it cannot. */
+  function editableRasterLayer(): { layer: ImageLayer; url: string } | string {
+    const layer = project.imageLayers.find((item) => item.id === selectedImageLayerId);
+    if (!layer) return 'Select a layer first.';
+    if (layer.shape || layer.text) return `“${layer.name}” is a vector layer. Rasterize it first.`;
+    if (layer.locked) return `“${layer.name}” is locked.`;
+    if (!layer.visible) return `“${layer.name}” is hidden.`;
+    const url = mediaUrls[layer.assetId];
+    if (!url) return `“${layer.name}” is still loading.`;
+    return { layer, url };
+  }
+  /**
+   * Loads the selected layer's pixels, runs a pixel operation in image space (with the selection projected into
+   * that space), and stores the result as a new undoable layer version.
+   */
+  async function editLayerPixels(operation: (canvas: HTMLCanvasElement, selectionMask: HTMLCanvasElement | null, toImage: (point: { x: number; y: number }) => { x: number; y: number }) => boolean | void, label: string) {
+    const target = editableRasterLayer();
+    if (typeof target === 'string') { setNotice(target); return; }
+    if (pixelBusy) return;
+    setPixelBusy(true);
+    try {
+      const canvas = await loadCanvas(target.url);
+      const toFrame = layerImageToFrame(target.layer, canvas.width, canvas.height, project.canvas.width, project.canvas.height);
+      const mask = selection ? maskToImageSpace(selection, toFrame, canvas.width, canvas.height) : null;
+      const toImage = (point: { x: number; y: number }) => applyAffine(invertAffine(toFrame), point);
+      if (operation(canvas, mask, toImage) === false) { setNotice('Click on the layer’s pixels.'); return; }
+      await applyLayerPixels(target.layer.id, await canvasBlob(canvas));
+      setNotice(`${label} on “${target.layer.name}”.`);
+    } catch (error) {
+      setNotice(`${label} failed: ${(error as Error).message}`);
+    } finally {
+      setPixelBusy(false);
+    }
+  }
+  function applySelection(next: HTMLCanvasElement, mode: SelectionMode) {
+    const combined = combineMasks(selection, next, mode);
+    setSelection(maskBounds(combined) ? combined : null);
+  }
+  function selectShape(shape: SelectionShape, mode: SelectionMode) {
+    const empty = shape.type === 'polygon' ? shape.points.length < 3 : shape.width < 1 || shape.height < 1;
+    if (empty) { if (mode === 'replace') setSelection(null); return; }
+    applySelection(maskFromShape(project.canvas.width, project.canvas.height, shape), mode);
+  }
+  function invertSelection() {
+    setSelection(selection ? invertMask(selection) : fullMask(project.canvas.width, project.canvas.height));
+  }
+  async function magicWand(point: { x: number; y: number }, mode: SelectionMode) {
+    const target = editableRasterLayer();
+    if (typeof target === 'string') { setNotice(target); return; }
+    try {
+      const canvas = await loadCanvas(target.url);
+      const toFrame = layerImageToFrame(target.layer, canvas.width, canvas.height, project.canvas.width, project.canvas.height);
+      const local = applyAffine(invertAffine(toFrame), point);
+      if (local.x < 0 || local.y < 0 || local.x >= canvas.width || local.y >= canvas.height) { if (mode === 'replace') setSelection(null); return; }
+      const pixels = canvas.getContext('2d', { willReadFrequently: true })!.getImageData(0, 0, canvas.width, canvas.height);
+      const region = floodRegion(pixels.data, canvas.width, canvas.height, local.x, local.y, fillTolerance, fillContiguous);
+      applySelection(regionToFrameMask(region, canvas.width, canvas.height, toFrame, project.canvas.width, project.canvas.height), mode);
+    } catch (error) {
+      setNotice(`Magic wand failed: ${(error as Error).message}`);
+    }
+  }
+  /** Eyedropper samples the visible composite, like Photoshop's default "All layers" sampling. */
+  async function sampleColor(point: { x: number; y: number }) {
+    try {
+      const blob = await renderEditedImage(null, project, 'image/png');
+      const bitmap = await createImageBitmap(blob);
+      const canvas = document.createElement('canvas');
+      canvas.width = 1; canvas.height = 1;
+      const context = canvas.getContext('2d')!;
+      context.drawImage(bitmap, Math.floor(point.x), Math.floor(point.y), 1, 1, 0, 0, 1, 1);
+      bitmap.close();
+      const [r, g, b, a] = context.getImageData(0, 0, 1, 1).data;
+      if (a === 0) { setNotice('That spot is transparent.'); return; }
+      setBrush((value) => ({ ...value, color: rgbToHex(r, g, b) }));
+    } catch (error) {
+      setNotice(`Could not sample the color: ${(error as Error).message}`);
+    }
+  }
+  /** Layer › New › Layer via Copy (Ctrl+J): selected pixels of the current layer on a new layer above it. */
+  async function layerViaCopy() {
+    const target = editableRasterLayer();
+    if (typeof target === 'string') { setNotice(target); return; }
+    try {
+      const canvas = await loadCanvas(target.url);
+      const toFrame = layerImageToFrame(target.layer, canvas.width, canvas.height, project.canvas.width, project.canvas.height);
+      const copy = copyPixels(canvas, selection ? maskToImageSpace(selection, toFrame, canvas.width, canvas.height) : null);
+      const blob = await canvasBlob(copy);
+      const assetId = crypto.randomUUID();
+      await storeMedia(assetId, blob);
+      mediaUrlMap.current = { ...mediaUrlMap.current, [assetId]: URL.createObjectURL(blob) };
+      setMediaUrls({ ...mediaUrlMap.current });
+      const asset: MediaAsset = { id: assetId, name: `${target.layer.name} copy.png`, kind: 'image', mimeType: 'image/png', size: blob.size };
+      const layer: ImageLayer = { ...target.layer, id: crypto.randomUUID(), assetId, name: `${target.layer.name} copy`, paint: true, locked: false };
+      const index = project.imageLayers.findIndex((item) => item.id === target.layer.id);
+      commit({ ...project, assets: [...project.assets, asset], imageLayers: [...project.imageLayers.slice(0, index + 1), layer, ...project.imageLayers.slice(index + 1)] });
+      setSelectedImageLayerId(layer.id);
+      setSelection(null);
+      setNotice(`Copied the ${selection ? 'selection' : 'layer'} to “${layer.name}”.`);
+    } catch (error) {
+      setNotice(`Layer via copy failed: ${(error as Error).message}`);
+    }
+  }
+  function handleSurfacePoint(tool: 'wand' | 'bucket' | 'eyedropper', point: { x: number; y: number }, mode: SelectionMode) {
+    if (tool === 'wand') void magicWand(point, mode);
+    else if (tool === 'eyedropper') void sampleColor(point);
+    else void editLayerPixels((canvas, mask, toImage) => bucketFill(canvas, toImage(point), brush.color, fillTolerance, fillContiguous, mask, brush.opacity), 'Paint bucket');
   }
   /** Adds a transparent, canvas-sized raster layer above the current selection for brush work. */
   async function addPaintLayer() {
@@ -1790,14 +1945,39 @@ export default function App() {
         </> : activeTool === 'image' ? <div className="image-studio-panel">
           <div className="effects-intro"><span className="eyebrow">EDITABLE COMPOSITION</span><p>Image layers stay separate in the project. Reorder, hide, transform, and blend them on the canvas. Select a layer, then use arrow keys to nudge it; hold Shift for larger steps.</p></div>
           <div className="image-tool-picker" role="radiogroup" aria-label="Image tool">
-            {([['move', 'Move', 'V', Move], ['brush', 'Brush', 'B', Brush], ['eraser', 'Eraser', 'E', Eraser]] as const).map(([id, label, key, Icon]) => <button key={id} role="radio" aria-checked={imageTool === id} className={`tool-chip ${imageTool === id ? 'selected' : ''}`} title={`${label} (${key})`} onClick={() => setImageTool(id)}><Icon size={13}/>{label}</button>)}
+            {([['move', 'Move', 'V', Move], ['marquee', 'Marquee', 'M', SquareDashed], ['ellipse', 'Ellipse', 'Shift M', CircleDashed], ['lasso', 'Lasso', 'L', Lasso], ['wand', 'Magic wand', 'W', Wand], ['brush', 'Brush', 'B', Brush], ['eraser', 'Eraser', 'E', Eraser], ['bucket', 'Bucket', 'G', PaintBucket], ['gradient', 'Gradient', 'Shift G', Blend], ['eyedropper', 'Eyedropper', 'I', Pipette], ['hand', 'Hand', 'H', Hand]] as const).map(([id, label, key, Icon]) => <button key={id} role="radio" aria-checked={imageTool === id} aria-label={label} className={`tool-chip ${imageTool === id ? 'selected' : ''}`} title={`${label} (${key})`} onClick={() => setImageTool(id)}><Icon size={13}/><span>{label}</span></button>)}
           </div>
-          {imageTool !== 'move' && <section className="brush-settings" aria-label="Brush settings">
+          <div className="color-swatches" aria-label="Colors">
+            <label title="Foreground color">Foreground<input aria-label="Foreground color" type="color" value={brush.color} onChange={(event) => setBrush({ ...brush, color: event.target.value })}/></label>
+            <label title="Background color">Background<input aria-label="Background color" type="color" value={backgroundColor} onChange={(event) => setBackgroundColor(event.target.value)}/></label>
+            <button className="icon-button tiny" aria-label="Swap colors" title="Swap colors (X)" onClick={() => { setBrush({ ...brush, color: backgroundColor }); setBackgroundColor(brush.color); }}><ArrowLeftRight size={13}/></button>
+            <button className="icon-button tiny" aria-label="Default colors" title="Default colors (D)" onClick={() => { setBrush({ ...brush, color: '#000000' }); setBackgroundColor('#ffffff'); }}><RotateCcw size={13}/></button>
+          </div>
+          {(imageTool === 'marquee' || imageTool === 'ellipse' || imageTool === 'lasso') && <p className="tool-hint">Drag on the canvas to select. Hold Shift to add, Alt to subtract, or press Shift while dragging to keep it square or round. Click outside to deselect.</p>}
+          {(imageTool === 'wand' || imageTool === 'bucket') && <section className="brush-settings" aria-label="Fill settings">
+            <label>Tolerance <output>{fillTolerance}</output><input aria-label="Tolerance" type="range" min="0" max="255" step="1" value={fillTolerance} onChange={(event) => setFillTolerance(Number(event.target.value))}/></label>
+            <label className="creative-check"><input aria-label="Contiguous" type="checkbox" checked={fillContiguous} onChange={(event) => setFillContiguous(event.target.checked)}/> Contiguous</label>
+            <small>{imageTool === 'wand' ? 'Click a color on the selected layer to select similar pixels.' : 'Click the selected layer to fill similar pixels with the foreground color, within the selection if there is one.'}</small>
+          </section>}
+          {imageTool === 'gradient' && <section className="brush-settings" aria-label="Gradient settings">
+            <label>Type<select aria-label="Gradient type" value={gradientKind} onChange={(event) => setGradientKind(event.target.value as 'linear' | 'radial')}><option value="linear">Linear</option><option value="radial">Radial</option></select></label>
+            <small>Drag on the canvas: foreground → background color, within the selection if there is one.</small>
+          </section>}
+          {imageTool === 'eyedropper' && <p className="tool-hint">Click the canvas to pick the foreground color from the visible image.</p>}
+          {imageTool === 'hand' && <p className="tool-hint">Drag to pan. Ctrl + and Ctrl − zoom, Ctrl 0 fits the canvas.</p>}
+          {selection && <section className="selection-actions" aria-label="Selection">
+            <strong>Selection</strong>
+            <button className="tool-chip" onClick={() => setSelection(null)} title="Deselect (Ctrl D)">Deselect</button>
+            <button className="tool-chip" onClick={invertSelection} title="Invert (Ctrl Shift I)">Invert</button>
+            <button className="tool-chip" onClick={() => void editLayerPixels((canvas, mask) => clearPixels(canvas, mask), 'Cleared selected pixels')} title="Delete">Delete pixels</button>
+            <button className="tool-chip" onClick={() => void editLayerPixels((canvas, mask) => fillPixels(canvas, brush.color, mask), 'Filled')} title="Fill with foreground (Alt Backspace)">Fill</button>
+            <button className="tool-chip" onClick={() => void layerViaCopy()} title="Layer via copy (Ctrl J)">Layer via copy</button>
+          </section>}
+          {(imageTool === 'brush' || imageTool === 'eraser') && <section className="brush-settings" aria-label="Brush settings">
             <label>Size <output>{brush.size}px</output><input aria-label="Brush size" type="range" min="1" max="400" step="1" value={brush.size} onChange={(event) => setBrush({ ...brush, size: Number(event.target.value) })}/></label>
             <label>Hardness <output>{Math.round(brush.hardness * 100)}%</output><input aria-label="Brush hardness" type="range" min="0" max="1" step="0.01" value={brush.hardness} onChange={(event) => setBrush({ ...brush, hardness: Number(event.target.value) })}/></label>
             <label>Opacity <output>{Math.round(brush.opacity * 100)}%</output><input aria-label="Brush opacity" type="range" min="0.01" max="1" step="0.01" value={brush.opacity} onChange={(event) => setBrush({ ...brush, opacity: Number(event.target.value) })}/></label>
-            {imageTool === 'brush' && <label className="brush-color">Color<input aria-label="Brush color" type="color" value={brush.color} onChange={(event) => setBrush({ ...brush, color: event.target.value })}/></label>}
-            <small>{!selectedImageLayer ? 'Select or add a layer to paint on it.' : selectedImageLayer.shape || selectedImageLayer.text ? 'Shape and text layers are vectors. Rasterize the layer (in its properties) to paint on it.' : selectedImageLayer.locked ? 'Unlock the layer to paint on it.' : `Painting on “${selectedImageLayer.name}”. [ and ] change size; Ctrl+Z undoes a stroke.`}</small>
+            <small>{!selectedImageLayer ? 'Select or add a layer to paint on it.' : selectedImageLayer.shape || selectedImageLayer.text ? 'Shape and text layers are vectors. Rasterize the layer (in its properties) to paint on it.' : selectedImageLayer.locked ? 'Unlock the layer to paint on it.' : `Painting on “${selectedImageLayer.name}”${selection ? ' inside the selection' : ''}. [ and ] change size; Ctrl+Z undoes a stroke.`}</small>
           </section>}
           <div className="image-layer-toolbar"><strong>Layers · {project.imageLayers.length}</strong><button className="tool-chip" onClick={() => void addPaintLayer()}><Plus size={13}/>New layer</button><button className="tool-chip" aria-label="Add shape layer" aria-expanded={shapePickerOpen} onClick={() => setShapePickerOpen((open) => !open)}><Shapes size={13}/>Shape</button><button className="tool-chip" aria-label="Add text layer" onClick={() => addVectorLayer({ text: defaultText(project.canvas.width) })}><Type size={13}/>Text</button><button className="tool-chip" disabled={!selectedImageLayer} onClick={() => selectedImageLayer && duplicateImageLayer(selectedImageLayer.id)}><Copy size={13}/>Duplicate</button></div>
           {shapePickerOpen && <ShapePicker onPick={(kind) => addVectorLayer({ shape: defaultShape(kind, project.canvas.width) })} label={(kind) => `Add ${shapeLabels[kind]} layer`}/>}
@@ -1830,6 +2010,8 @@ export default function App() {
             <div className="image-crop-heading">NON-DESTRUCTIVE CROP · %</div><div className="visual-transform-grid image-crop-grid">
               {([['cropLeft', 'Crop left'], ['cropTop', 'Crop top'], ['cropRight', 'Crop right'], ['cropBottom', 'Crop bottom']] as const).map(([edge, label]) => <label key={edge}>{label}<input aria-label={label} type="number" min="0" max="95" step="1" value={Math.round(selectedImageLayer[edge] * 100)} disabled={selectedImageLayer.locked} onChange={(event) => updateLayerCrop(selectedImageLayer.id, edge, event.currentTarget.valueAsNumber || 0)}/></label>)}
             </div>
+          <LayerAdjustFields adjust={selectedImageLayer.adjust} disabled={selectedImageLayer.locked} onChange={(adjust) => updateImageLayer(selectedImageLayer.id, { adjust })}/>
+            <LayerStyleFields style={selectedImageLayer.style} disabled={selectedImageLayer.locked} onChange={(style) => updateImageLayer(selectedImageLayer.id, { style })}/>
           </section>}
           {project.imageLayers.length > 0 && <section className="image-export-row" aria-label="Export composition">
             <select aria-label="Image export format" value={imageExportType} onChange={(event) => setImageExportType(event.target.value as ImageExportType)}><option value="image/png">PNG (transparent)</option><option value="image/jpeg">JPEG</option><option value="image/webp">WebP</option></select>
@@ -1913,27 +2095,31 @@ export default function App() {
       </aside>
 
       <section className="editor-main">
-        <div className="canvas-toolbar"><div className="canvas-select"><span className="canvas-dot"/><span>Canvas</span><span className="toolbar-muted">·</span><label className="canvas-preset-select"><select aria-label="Canvas aspect ratio" value={canvasPresetId(project.canvas.width, project.canvas.height)} onChange={(event) => updateCanvasPreset(event.target.value)}>{CANVAS_PRESETS.map((preset) => <option key={preset.id} value={preset.id}>{preset.label}</option>)}<option value="custom" disabled>Custom {project.canvas.width} × {project.canvas.height}</option></select><ChevronDown size={12}/></label><button className="mobile-import" onClick={() => fileRef.current?.click()}><Upload size={14}/>Import</button></div><div className="canvas-tools"><button className="tool-chip" aria-pressed={safeMarginsEnabled} onClick={toggleSafeMargins}><Frame size={14}/>Safe area</button><span className="toolbar-separator"/><button className="icon-button tiny" title="Zoom out" onClick={() => setCanvasZoom((value) => Math.max(0.5, value - 0.1))}><ZoomOut size={15}/></button><button className="zoom-value" onClick={() => setCanvasZoom(1)}>{Math.round(canvasZoom * 100)}%</button><button className="icon-button tiny" title="Zoom in" onClick={() => setCanvasZoom((value) => Math.min(1.5, value + 0.1))}><ZoomIn size={15}/></button><button className="icon-button tiny" title="Fit to screen" onClick={() => setCanvasZoom(1)}><Maximize2 size={14}/></button></div></div>
+        <div className="canvas-toolbar"><div className="canvas-select"><span className="canvas-dot"/><span>Canvas</span><span className="toolbar-muted">·</span><label className="canvas-preset-select"><select aria-label="Canvas aspect ratio" value={canvasPresetId(project.canvas.width, project.canvas.height)} onChange={(event) => updateCanvasPreset(event.target.value)}>{CANVAS_PRESETS.map((preset) => <option key={preset.id} value={preset.id}>{preset.label}</option>)}<option value="custom" disabled>Custom {project.canvas.width} × {project.canvas.height}</option></select><ChevronDown size={12}/></label><button className="mobile-import" onClick={() => fileRef.current?.click()}><Upload size={14}/>Import</button></div><div className="canvas-tools"><button className="tool-chip" aria-pressed={safeMarginsEnabled} onClick={toggleSafeMargins}><Frame size={14}/>Safe area</button><span className="toolbar-separator"/><button className="icon-button tiny" title="Zoom out" onClick={() => setCanvasZoom((value) => Math.max(0.25, Math.round(value / 1.25 * 100) / 100))}><ZoomOut size={15}/></button><button className="zoom-value" onClick={() => { setCanvasZoom(1); setCanvasPan({ x: 0, y: 0 }); }}>{Math.round(canvasZoom * 100)}%</button><button className="icon-button tiny" title="Zoom in" onClick={() => setCanvasZoom((value) => Math.min(4, Math.round(value * 1.25 * 100) / 100))}><ZoomIn size={15}/></button><button className="icon-button tiny" title="Fit to screen · Ctrl 0" onClick={() => { setCanvasZoom(1); setCanvasPan({ x: 0, y: 0 }); }}><Maximize2 size={14}/></button></div></div>
         <div className="preview-stage">
           <div className="stage-corner top-left"/><div className="stage-corner top-right"/><div className="stage-corner bottom-left"/><div className="stage-corner bottom-right"/>
-          <div className="canvas-frame" style={{ aspectRatio: `${project.canvas.width} / ${project.canvas.height}`, transform: `scale(${canvasZoom})` }}>
+          <div className="canvas-frame" style={{ aspectRatio: `${project.canvas.width} / ${project.canvas.height}`, transform: `translate(${canvasPan.x}px, ${canvasPan.y}px) scale(${canvasZoom})`, transition: imageTool === 'hand' ? 'none' : undefined }}>
             <div className="canvas-gradient" style={{ background: project.canvas.background }}>
-              {activeTool === 'image' ? <div className="image-composition" aria-label="Layered image composition" onPointerMove={moveImageLayerResize} onPointerUp={finishImageLayerResize} onPointerCancel={finishImageLayerResize}>{project.imageLayers.map((layer, index) => {
+              {activeTool === 'image' ? <div className="image-composition" ref={compositionRef} aria-label="Layered image composition" onPointerMove={moveImageLayerResize} onPointerUp={finishImageLayerResize} onPointerCancel={finishImageLayerResize}>{project.imageLayers.map((layer, index) => {
                 if (!layer.visible) return null;
+                // Layers with a style or adjustments get a group wrapper so the filter applies after the transform (matches export).
+                const fx = hasLayerFx(layer);
+                const wrap = (node: ReactNode) => fx ? <div key={layer.id} className="layer-fx-group" data-layer-fx={layer.id} style={{ zIndex: index, opacity: layer.opacity, mixBlendMode: layer.blendMode, filter: layerFilter(layer, compositionWidth / project.canvas.width) }}>{node}</div> : node;
+                const groupReset = fx ? { opacity: 1, mixBlendMode: 'normal' as const, zIndex: undefined } : {};
                 if (layer.shape || layer.text) {
                   const vectorStyle = { zIndex: index, opacity: layer.opacity, mixBlendMode: layer.blendMode, clipPath: `inset(${layer.cropTop * 100}% ${layer.cropRight * 100}% ${layer.cropBottom * 100}% ${layer.cropLeft * 100}%)`, maskImage: layer.mask === 'ellipse' ? 'radial-gradient(ellipse, #000 69%, transparent 70%)' : undefined, WebkitMaskImage: layer.mask === 'ellipse' ? 'radial-gradient(ellipse, #000 69%, transparent 70%)' : undefined, transform: `translate(${layer.x}%, ${layer.y}%) rotate(${layer.rotation}deg) scale(${layer.scale * (layer.flipX ? -1 : 1)}, ${layer.scale * (layer.flipY ? -1 : 1)})`, touchAction: 'none' } as const;
-                  return <VectorLayerSvg key={layer.id} layer={layer} width={project.canvas.width} height={project.canvas.height} style={vectorStyle} onPointerDown={(event) => imageTool === 'move' && beginImageLayerDrag(event, layer)} onPointerMove={moveImageLayer} onPointerUp={finishImageLayerDrag}/>;
+                  return wrap(<VectorLayerSvg key={layer.id} layer={layer} width={project.canvas.width} height={project.canvas.height} style={{ ...vectorStyle, ...groupReset }} onPointerDown={(event) => imageTool === 'move' && beginImageLayerDrag(event, layer)} onPointerMove={moveImageLayer} onPointerUp={finishImageLayerDrag}/>);
                 }
                 const asset = project.assets.find((item) => item.id === layer.assetId);
                 const url = mediaUrls[layer.assetId];
                 if (!asset || !url) return null;
                 const style = effectStyle(project.effects, asset.id, project.colorAdjustments[asset.id]);
                 const layerStyle = { zIndex: index, opacity: layer.opacity, mixBlendMode: layer.blendMode, filter: style.filter, clipPath: `inset(${layer.cropTop * 100}% ${layer.cropRight * 100}% ${layer.cropBottom * 100}% ${layer.cropLeft * 100}%)`, maskImage: layer.mask === 'ellipse' ? 'radial-gradient(ellipse, #000 69%, transparent 70%)' : undefined, WebkitMaskImage: layer.mask === 'ellipse' ? 'radial-gradient(ellipse, #000 69%, transparent 70%)' : undefined, transform: `translate(${layer.x}%, ${layer.y}%) rotate(${layer.rotation}deg) scale(${layer.scale * (layer.flipX ? -1 : 1)}, ${layer.scale * (layer.flipY ? -1 : 1)})`, touchAction: 'none' } as const;
-                if (imageTool !== 'move' && layer.id === selectedImageLayerId && !layer.locked) {
-                  return <PaintLayerCanvas key={layer.id} layer={layer} url={url} frameWidth={project.canvas.width} frameHeight={project.canvas.height} tool={imageTool} brush={brush} layerStyle={layerStyle} onCommit={(blob) => void applyLayerPixels(layer.id, blob)} onError={setNotice}/>;
+                if ((imageTool === 'brush' || imageTool === 'eraser') && layer.id === selectedImageLayerId && !layer.locked) {
+                  return wrap(<PaintLayerCanvas key={layer.id} layer={layer} url={url} frameWidth={project.canvas.width} frameHeight={project.canvas.height} tool={imageTool} brush={brush} layerStyle={{ ...layerStyle, ...groupReset }} selection={selection} onCommit={(blob) => void applyLayerPixels(layer.id, blob)} onError={setNotice}/>);
                 }
-                return <img key={layer.id} alt={layer.name} src={url} draggable={false} onPointerDown={(event) => imageTool === 'move' && beginImageLayerDrag(event, layer)} onPointerMove={moveImageLayer} onPointerUp={finishImageLayerDrag} onPointerCancel={finishImageLayerDrag} style={{ ...layerStyle, cursor: layer.locked || imageTool !== 'move' ? 'default' : 'grab' }} />;
-              })}{imageTool === 'move' && selectedImageLayer && selectedImageLayer.visible && !selectedImageLayer.locked && <div className="image-transform-box" role="group" aria-label={`Resize ${selectedImageLayer.name}`} style={{ transform: `translate(${selectedImageLayer.x}%, ${selectedImageLayer.y}%) rotate(${selectedImageLayer.rotation}deg) scale(${selectedImageLayer.scale})` }}><button type="button" className="image-transform-handle nw" aria-label="Resize layer from top left" onPointerDown={(event) => beginImageLayerResize(event, selectedImageLayer)}/><button type="button" className="image-transform-handle ne" aria-label="Resize layer from top right" onPointerDown={(event) => beginImageLayerResize(event, selectedImageLayer)}/><button type="button" className="image-transform-handle sw" aria-label="Resize layer from bottom left" onPointerDown={(event) => beginImageLayerResize(event, selectedImageLayer)}/><button type="button" className="image-transform-handle se" aria-label="Resize layer from bottom right" onPointerDown={(event) => beginImageLayerResize(event, selectedImageLayer)}/></div>}</div> : previewMode === 'timeline' ? <TimelineComposition items={activeTimelineItems} mediaUrls={mediaUrls} effects={project.effects} colorAdjustments={project.colorAdjustments} overlays={project.textOverlays} playhead={playhead} selectedOverlayId={selectedTextOverlayId} onSelectOverlay={setSelectedTextOverlayId} onMediaElement={setTimelineMediaElement} onMediaMetadata={updateClipDuration} canvasWidth={project.canvas.width} canvasHeight={project.canvas.height} activeElements={project.elements.filter((element) => playhead >= element.start && playhead < element.start + element.duration).length}><ElementsLayer elements={project.elements} time={playhead} width={project.canvas.width} height={project.canvas.height} selectedId={selectedElementId} playing={playing} onSelect={selectElement} onLiveStart={beginLiveEdit} onLiveChange={liveUpdateElement} onLiveEnd={endLiveEdit}/></TimelineComposition> : selectedAsset && mediaUrls[selectedAsset.id] ? <div className="media-preview">
+                return wrap(<img key={layer.id} alt={layer.name} src={url} draggable={false} onPointerDown={(event) => imageTool === 'move' && beginImageLayerDrag(event, layer)} onPointerMove={moveImageLayer} onPointerUp={finishImageLayerDrag} onPointerCancel={finishImageLayerDrag} style={{ ...layerStyle, ...groupReset, cursor: layer.locked || imageTool !== 'move' ? 'default' : 'grab' }} />);
+              })}{selection && <SelectionOutline mask={selection}/>}{imageTool !== 'move' && imageTool !== 'brush' && imageTool !== 'eraser' && <ImageToolSurface tool={imageTool} frameWidth={project.canvas.width} frameHeight={project.canvas.height} onSelect={selectShape} onPoint={handleSurfacePoint} onGradient={(from, to) => void editLayerPixels((canvas, mask, toImage) => drawGradient(canvas, toImage(from), toImage(to), brush.color, backgroundColor, gradientKind, mask, brush.opacity), 'Gradient')} onPan={(dx, dy) => setCanvasPan((pan) => ({ x: pan.x + dx, y: pan.y + dy }))}/>}{imageTool === 'move' && selectedImageLayer && selectedImageLayer.visible && !selectedImageLayer.locked && <div className="image-transform-box" role="group" aria-label={`Resize ${selectedImageLayer.name}`} style={{ transform: `translate(${selectedImageLayer.x}%, ${selectedImageLayer.y}%) rotate(${selectedImageLayer.rotation}deg) scale(${selectedImageLayer.scale})` }}><button type="button" className="image-transform-handle nw" aria-label="Resize layer from top left" onPointerDown={(event) => beginImageLayerResize(event, selectedImageLayer)}/><button type="button" className="image-transform-handle ne" aria-label="Resize layer from top right" onPointerDown={(event) => beginImageLayerResize(event, selectedImageLayer)}/><button type="button" className="image-transform-handle sw" aria-label="Resize layer from bottom left" onPointerDown={(event) => beginImageLayerResize(event, selectedImageLayer)}/><button type="button" className="image-transform-handle se" aria-label="Resize layer from bottom right" onPointerDown={(event) => beginImageLayerResize(event, selectedImageLayer)}/></div>}</div> : previewMode === 'timeline' ? <TimelineComposition items={activeTimelineItems} mediaUrls={mediaUrls} effects={project.effects} colorAdjustments={project.colorAdjustments} overlays={project.textOverlays} playhead={playhead} selectedOverlayId={selectedTextOverlayId} onSelectOverlay={setSelectedTextOverlayId} onMediaElement={setTimelineMediaElement} onMediaMetadata={updateClipDuration} canvasWidth={project.canvas.width} canvasHeight={project.canvas.height} activeElements={project.elements.filter((element) => playhead >= element.start && playhead < element.start + element.duration).length}><ElementsLayer elements={project.elements} time={playhead} width={project.canvas.width} height={project.canvas.height} selectedId={selectedElementId} playing={playing} onSelect={selectElement} onLiveStart={beginLiveEdit} onLiveChange={liveUpdateElement} onLiveEnd={endLiveEdit}/></TimelineComposition> : selectedAsset && mediaUrls[selectedAsset.id] ? <div className="media-preview">
                 {selectedAsset.kind === 'video' ? <video src={mediaUrls[selectedAsset.id]} style={{ filter: previewEffect.filter }} playsInline controls/> : selectedAsset.kind === 'image' ? <img src={mediaUrls[selectedAsset.id]} alt={selectedAsset.name} style={{ filter: previewEffect.filter }}/> : <div className="audio-preview"><div className="audio-preview-icon"><AudioLines size={25}/></div><strong>{selectedAsset.name}</strong><span>Audio preview</span><audio src={mediaUrls[selectedAsset.id]} controls/></div>}
                 {selectedAsset.kind !== 'audio' && previewEffect.vignette > 0 && <div className="preview-vignette" style={{ background: `radial-gradient(ellipse at center, transparent 38%, rgba(0,0,0,${previewEffect.vignette * 0.78}) 100%)` }}/>}
               </div> : <><div className="canvas-glow one"/><div className="canvas-glow two"/><div className="canvas-center"><div className="center-mark"><Clapperboard size={21}/></div><span className="canvas-overline">{selectedAsset ? 'MEDIA PREVIEW' : 'YOUR NEXT STORY'}</span><strong>{selectedAsset ? selectedAsset.name : <>Make room<br/>for the <em>moment.</em></>}</strong><span className="canvas-caption">{selectedAsset ? loadingAssetId === selectedAsset.id ? 'Restoring media…' : 'Media preview is unavailable on this device.' : 'A new canvas is a blank invitation.'}</span></div></>}

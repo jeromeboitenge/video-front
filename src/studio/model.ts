@@ -21,11 +21,19 @@ export type ShapeSpec = { kind: ShapeKind; width: number; height: number; fill: 
 export type TextSpec = { content: string; fontFamily: FontFamily; fontSize: number; fontWeight: 'normal' | 'bold'; italic: boolean; color: string; align: 'left' | 'center' | 'right'; strokeColor: string; strokeWidth: number };
 /** A timed graphic on the video timeline. x/y are the centre as fractions of the frame. */
 export type TimelineElement = { id: string; start: number; duration: number; x: number; y: number; rotation: number; opacity: number; animation?: ElementAnimation; animationOut?: ElementAnimation; shape?: ShapeSpec; sticker?: { emoji: string; size: number } };
+/** Per-layer adjustments (Image › Adjustments). Percent values are -100..100, hue is degrees, blur is canvas pixels. */
+export type LayerAdjust = { brightness: number; contrast: number; saturation: number; hue: number; blur: number };
+/** Photoshop-style layer effects; sizes and distances are canvas pixels. */
+export type LayerStyle = {
+  dropShadow?: { enabled: boolean; color: string; opacity: number; angle: number; distance: number; blur: number };
+  stroke?: { enabled: boolean; color: string; size: number };
+  outerGlow?: { enabled: boolean; color: string; opacity: number; size: number };
+};
 export const BLEND_MODES = ['normal', 'multiply', 'screen', 'overlay', 'darken', 'lighten', 'color-dodge', 'color-burn', 'hard-light', 'soft-light', 'difference', 'exclusion', 'hue', 'saturation', 'color', 'luminosity'] as const;
 export type BlendMode = typeof BLEND_MODES[number];
 export type TimelineClip = { id: string; assetId: string; trackId: string; start: number; duration: number; sourceOffset: number; speed?: number; volume?: number; x?: number; y?: number; scale?: number; rotation?: number; opacity?: number; keyframes?: ClipKeyframe[]; transitionIn?: number; transitionOut?: number; transitionInStyle?: TransitionStyle; transitionOutStyle?: TransitionStyle };
 export type TextOverlay = { id: string; kind: 'title' | 'caption'; text: string; start: number; duration: number; position: 'top' | 'center' | 'bottom'; fontSize: number; color: string; fontFamily?: FontFamily; fontWeight?: 'normal' | 'bold'; italic?: boolean; align?: 'left' | 'center' | 'right'; outlineColor?: string; outlineWidth?: number; animation?: TextAnimation; animationOut?: ElementAnimation };
-export type ImageLayer = { id: string; assetId: string; name: string; visible: boolean; locked: boolean; opacity: number; blendMode: BlendMode; mask?: 'none' | 'ellipse'; flipX?: boolean; flipY?: boolean; paint?: boolean; shape?: ShapeSpec; text?: TextSpec; x: number; y: number; scale: number; rotation: number; cropLeft: number; cropTop: number; cropRight: number; cropBottom: number };
+export type ImageLayer = { id: string; assetId: string; name: string; visible: boolean; locked: boolean; opacity: number; blendMode: BlendMode; mask?: 'none' | 'ellipse'; flipX?: boolean; flipY?: boolean; paint?: boolean; shape?: ShapeSpec; text?: TextSpec; adjust?: LayerAdjust; style?: LayerStyle; x: number; y: number; scale: number; rotation: number; cropLeft: number; cropTop: number; cropRight: number; cropBottom: number };
 export type ProjectDocument = { version: 1; project: { id: string; name: string }; canvas: { width: number; height: number; fps: number; background: string }; tracks: Track[]; clips: TimelineClip[]; assets: MediaAsset[]; imageLayers: ImageLayer[]; effects: AppliedEffect[]; colorAdjustments: Record<string, ColorAdjustment>; textOverlays: TextOverlay[]; elements: TimelineElement[]; settings: Record<string, unknown> };
 
 const isRecord = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);
@@ -40,6 +48,20 @@ export function isTextSpec(value: unknown): value is TextSpec {
   return isRecord(value) && typeof value.content === 'string' && value.content.length <= 2000 && (FONT_FAMILIES as readonly string[]).includes(String(value.fontFamily))
     && finiteIn(value.fontSize, 4, 1000) && ['normal', 'bold'].includes(String(value.fontWeight)) && typeof value.italic === 'boolean' && typeof value.color === 'string'
     && ['left', 'center', 'right'].includes(String(value.align)) && typeof value.strokeColor === 'string' && finiteIn(value.strokeWidth, 0, 100);
+}
+
+export function isLayerAdjust(value: unknown): value is LayerAdjust {
+  return isRecord(value) && finiteIn(value.brightness, -100, 100) && finiteIn(value.contrast, -100, 100) && finiteIn(value.saturation, -100, 100)
+    && finiteIn(value.hue, -180, 180) && finiteIn(value.blur, 0, 200);
+}
+
+export function isLayerStyle(value: unknown): value is LayerStyle {
+  if (!isRecord(value)) return false;
+  const { dropShadow, stroke, outerGlow } = value;
+  const enabled = (item: Record<string, unknown>) => typeof item.enabled === 'boolean' && typeof item.color === 'string';
+  return (dropShadow === undefined || (isRecord(dropShadow) && enabled(dropShadow) && finiteIn(dropShadow.opacity, 0, 1) && finiteIn(dropShadow.angle, -360, 360) && finiteIn(dropShadow.distance, 0, 1000) && finiteIn(dropShadow.blur, 0, 500)))
+    && (stroke === undefined || (isRecord(stroke) && enabled(stroke) && finiteIn(stroke.size, 0, 100)))
+    && (outerGlow === undefined || (isRecord(outerGlow) && enabled(outerGlow) && finiteIn(outerGlow.opacity, 0, 1) && finiteIn(outerGlow.size, 0, 500)));
 }
 
 function isTimelineElement(value: unknown): value is TimelineElement {
@@ -119,7 +141,7 @@ export function parseProjectDocument(value: unknown): ProjectDocument {
       const source = vector
         ? (layer.shape === undefined || isShapeSpec(layer.shape)) && (layer.text === undefined || isTextSpec(layer.text)) && !(layer.shape && layer.text)
         : assets.some((asset) => isRecord(asset) && asset.id === layer.assetId && asset.kind === 'image');
-      return typeof layer.id === 'string' && typeof layer.assetId === 'string' && source && typeof layer.name === 'string' && typeof layer.visible === 'boolean' && typeof layer.locked === 'boolean' && Number.isFinite(layer.opacity) && Number(layer.opacity) >= 0 && Number(layer.opacity) <= 1 && (BLEND_MODES as readonly string[]).includes(String(layer.blendMode)) && (layer.mask === undefined || ['none', 'ellipse'].includes(String(layer.mask))) && (layer.flipX === undefined || typeof layer.flipX === 'boolean') && (layer.flipY === undefined || typeof layer.flipY === 'boolean') && (layer.paint === undefined || typeof layer.paint === 'boolean') && Number.isFinite(layer.x) && Number.isFinite(layer.y) && Number.isFinite(layer.scale) && Number(layer.scale) >= 0.1 && Number(layer.scale) <= 5 && Number.isFinite(layer.rotation) && ['cropLeft', 'cropTop', 'cropRight', 'cropBottom'].every((field) => { const value = crop[field]; return value === undefined || (typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 0.9); }) && Number(crop.cropLeft ?? 0) + Number(crop.cropRight ?? 0) < 1 && Number(crop.cropTop ?? 0) + Number(crop.cropBottom ?? 0) < 1;
+      return typeof layer.id === 'string' && typeof layer.assetId === 'string' && source && (layer.adjust === undefined || isLayerAdjust(layer.adjust)) && (layer.style === undefined || isLayerStyle(layer.style)) && typeof layer.name === 'string' && typeof layer.visible === 'boolean' && typeof layer.locked === 'boolean' && Number.isFinite(layer.opacity) && Number(layer.opacity) >= 0 && Number(layer.opacity) <= 1 && (BLEND_MODES as readonly string[]).includes(String(layer.blendMode)) && (layer.mask === undefined || ['none', 'ellipse'].includes(String(layer.mask))) && (layer.flipX === undefined || typeof layer.flipX === 'boolean') && (layer.flipY === undefined || typeof layer.flipY === 'boolean') && (layer.paint === undefined || typeof layer.paint === 'boolean') && Number.isFinite(layer.x) && Number.isFinite(layer.y) && Number.isFinite(layer.scale) && Number(layer.scale) >= 0.1 && Number(layer.scale) <= 5 && Number.isFinite(layer.rotation) && ['cropLeft', 'cropTop', 'cropRight', 'cropBottom'].every((field) => { const value = crop[field]; return value === undefined || (typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 0.9); }) && Number(crop.cropLeft ?? 0) + Number(crop.cropRight ?? 0) < 1 && Number(crop.cropTop ?? 0) + Number(crop.cropBottom ?? 0) < 1;
     }))) ||
     !document.settings ||
     !isRecord(document.settings)

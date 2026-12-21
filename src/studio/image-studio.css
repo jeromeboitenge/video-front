@@ -65,3 +65,37 @@
 .image-layer-toolbar{flex-wrap:wrap;row-gap:6px}
 .image-layer-toolbar strong{flex-basis:100%}
 .image-layer-toolbar .tool-chip{border:1px solid var(--line)}
+/* Photoshop-style toolbox, selections and layer effects */
+.image-tool-picker{grid-template-columns:repeat(4,1fr)}
+.image-tool-picker .tool-chip{flex-direction:column;height:38px;gap:3px;padding:3px 2px;font-size:8px;line-height:1.1;text-align:center}
+.image-tool-picker .tool-chip span{max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.color-swatches{display:flex;align-items:center;gap:6px;margin:0 0 8px;font-size:9px;color:#9a9aa2}
+.color-swatches label{display:flex;flex-direction:column;align-items:center;gap:2px;font-size:8px}
+.color-swatches input[type=color]{width:30px;height:22px;padding:0;border:1px solid var(--line);border-radius:4px;background:transparent;cursor:pointer}
+.tool-hint{margin:0 0 9px;padding:7px 8px;border:1px solid var(--line);border-radius:5px;background:var(--panel2);color:#a5a4ad;font-size:9px;line-height:1.45}
+.brush-settings select{height:24px;border:1px solid #34353b;border-radius:4px;background:#17181b;color:#e5e3e9;font-size:9px}
+.brush-settings .creative-check{display:flex;gap:6px}
+.selection-actions{display:flex;flex-wrap:wrap;align-items:center;gap:4px;margin:0 0 9px;padding:7px;border:1px dashed #a886ff80;border-radius:6px;background:#a886ff12;font-size:9px}
+.selection-actions strong{width:100%;color:#d8ccff;font:500 8px 'DM Mono',monospace;letter-spacing:.6px;text-transform:uppercase}
+.selection-actions .tool-chip{border:1px solid var(--line)}
+.image-composition .layer-fx-group{position:absolute;inset:0;pointer-events:none}
+.image-composition .layer-fx-group>*{pointer-events:auto}
+.image-composition .selection-outline{position:absolute;inset:0;width:100%;height:100%;z-index:10001;pointer-events:none}
+.image-composition .image-tool-surface{position:absolute;inset:0;z-index:10002;touch-action:none;cursor:crosshair}
+.image-composition .image-tool-surface svg{position:absolute;inset:0;width:100%;height:100%;overflow:visible;pointer-events:none}
+.image-tool-surface.tool-hand{cursor:grab}
+.image-tool-surface.tool-hand:active{cursor:grabbing}
+.image-tool-surface.tool-eyedropper{cursor:copy}
+.image-tool-surface.tool-bucket{cursor:cell}
+.layer-fx-section{margin-top:13px;padding-top:9px;border-top:1px solid #2c2d32}
+.layer-fx-section h3{margin:0 0 7px;color:#9b8db9;font:500 8px 'DM Mono',monospace;letter-spacing:.5px;text-transform:uppercase}
+.layer-fx-section .fx-slider{display:grid;grid-template-columns:1fr auto;gap:2px 6px;align-items:center;margin:6px 0;color:#92919a;font-size:8px}
+.layer-fx-section .fx-slider input[type=range]{grid-column:1/-1;width:100%;accent-color:#ad91f5}
+.layer-fx-section .fx-slider output{font-variant-numeric:tabular-nums;color:#c7c6cd}
+.layer-fx-section .fx-toggle{display:flex;align-items:center;gap:6px;margin:8px 0 4px;color:#d5d4da;font-size:9px}
+.layer-fx-section .fx-toggle input[type=color]{margin-left:auto;width:26px;height:18px;padding:0;border:1px solid var(--line);background:transparent}
+.layer-fx-section .fx-body{padding-left:14px}
+.layer-fx-section .fx-reset{font-size:8px;color:#ad95e7}
+.layer-fx-section>header{display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;color:#9b8db9;font:500 8px 'DM Mono',monospace;letter-spacing:.5px}
+.layer-fx-section>header button{font:9px 'DM Sans',sans-serif;color:#ad95e7}
+.layer-fx-section .fx-block{padding:2px 0 4px;border-bottom:1px dashed #2a2b30}

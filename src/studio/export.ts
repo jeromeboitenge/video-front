@@ -1,6 +1,7 @@
 import { getCloudMediaContent } from './api';
 import { effectStyle, type AppliedEffect, type ColorAdjustment } from './effects';
 import { drawTimelineElement, drawVectorLayer } from './elements';
+import { hasLayerFx, layerFilter } from './layerStyle';
 import { clipMotionAt, textMotionAt } from './motion';
 import { clipOpacityAt, clipSourceTimeAt, clipTransformAt, MAX_CLIP_SPEED, MIN_CLIP_SPEED, type MediaAsset, type ProjectDocument, type TimelineClip, type Track } from './model';
 import { readMedia } from './mediaStore';
@@ -159,29 +160,45 @@ async function renderImageComposition(project: ProjectDocument, type: ImageExpor
       const width = (bitmap?.width ?? 0) * ratio;
       const height = (bitmap?.height ?? 0) * ratio;
       const effect = asset ? effectStyle(project.effects, asset.id, project.colorAdjustments[asset.id]) : { filter: undefined, vignette: 0 };
-      context.save();
-      context.globalAlpha = layer.opacity;
-      context.globalCompositeOperation = layer.blendMode === 'normal' ? 'source-over' : layer.blendMode;
-      context.filter = effect.filter ?? 'none';
-      context.translate(canvas.width / 2 + layer.x * canvas.width / 100, canvas.height / 2 + layer.y * canvas.height / 100);
-      context.rotate(layer.rotation * Math.PI / 180);
-      context.scale(layer.scale * (layer.flipX ? -1 : 1), layer.scale * (layer.flipY ? -1 : 1));
-      if (layer.mask === 'ellipse') {
-        context.beginPath();
-        context.ellipse(0, 0, canvas.width / 2, canvas.height / 2, 0, 0, Math.PI * 2);
-        context.clip();
+      // Layers with styles/adjustments render into their own group first, then composite with the shared filter
+      // (the same string the preview applies after the layer transform).
+      const fx = hasLayerFx(layer);
+      const group = fx ? document.createElement('canvas') : undefined;
+      if (group) { group.width = canvas.width; group.height = canvas.height; }
+      const target = group?.getContext('2d') ?? context;
+      target.save();
+      if (!fx) {
+        target.globalAlpha = layer.opacity;
+        target.globalCompositeOperation = layer.blendMode === 'normal' ? 'source-over' : layer.blendMode;
       }
-      context.beginPath();
-      context.rect(
+      target.filter = effect.filter ?? 'none';
+      target.translate(canvas.width / 2 + layer.x * canvas.width / 100, canvas.height / 2 + layer.y * canvas.height / 100);
+      target.rotate(layer.rotation * Math.PI / 180);
+      target.scale(layer.scale * (layer.flipX ? -1 : 1), layer.scale * (layer.flipY ? -1 : 1));
+      if (layer.mask === 'ellipse') {
+        target.beginPath();
+        target.ellipse(0, 0, canvas.width / 2, canvas.height / 2, 0, 0, Math.PI * 2);
+        target.clip();
+      }
+      target.beginPath();
+      target.rect(
         -canvas.width / 2 + canvas.width * (layer.cropLeft ?? 0),
         -canvas.height / 2 + canvas.height * (layer.cropTop ?? 0),
         canvas.width * (1 - (layer.cropLeft ?? 0) - (layer.cropRight ?? 0)),
         canvas.height * (1 - (layer.cropTop ?? 0) - (layer.cropBottom ?? 0)),
       );
-      context.clip();
-      if (bitmap) context.drawImage(bitmap, -width / 2, -height / 2, width, height);
-      else drawVectorLayer(context, layer);
-      context.restore();
+      target.clip();
+      if (bitmap) target.drawImage(bitmap, -width / 2, -height / 2, width, height);
+      else drawVectorLayer(target, layer);
+      target.restore();
+      if (group) {
+        context.save();
+        context.globalAlpha = layer.opacity;
+        context.globalCompositeOperation = layer.blendMode === 'normal' ? 'source-over' : layer.blendMode;
+        context.filter = layerFilter(layer) || 'none';
+        context.drawImage(group, 0, 0);
+        context.restore();
+      }
       if (effect.vignette > 0) {
         const gradient = context.createRadialGradient(canvas.width / 2, canvas.height / 2, canvas.height * 0.16, canvas.width / 2, canvas.height / 2, canvas.height * 0.72);
         gradient.addColorStop(0, 'rgba(0,0,0,0)');

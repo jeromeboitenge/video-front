@@ -1,6 +1,8 @@
 import { getCloudMediaContent } from './api';
 import { effectStyle, type AppliedEffect, type ColorAdjustment } from './effects';
-import { clipOpacityAt, clipSourceTimeAt, clipTransformAt, clipVisualOpacityAt, MAX_CLIP_SPEED, MIN_CLIP_SPEED, type MediaAsset, type ProjectDocument, type TimelineClip, type Track } from './model';
+import { drawTimelineElement, drawVectorLayer } from './elements';
+import { clipMotionAt, textMotionAt } from './motion';
+import { clipOpacityAt, clipSourceTimeAt, clipTransformAt, MAX_CLIP_SPEED, MIN_CLIP_SPEED, type MediaAsset, type ProjectDocument, type TimelineClip, type Track } from './model';
 import { readMedia } from './mediaStore';
 
 type ExportClip = {
@@ -60,15 +62,16 @@ export function createExportPlan(project: ProjectDocument): ExportPlan {
   const duration = Math.max(
     project.clips.reduce((end, clip) => Math.max(end, clip.start + clip.duration), 0),
     project.textOverlays.reduce((end, overlay) => Math.max(end, overlay.start + overlay.duration), 0),
+    (project.elements ?? []).reduce((end, element) => Math.max(end, element.start + element.duration), 0),
   );
-  if (duration <= 0) throw new Error('Add a timeline clip, title, or caption before exporting.');
+  if (duration <= 0) throw new Error('Add a timeline clip, title, caption, or element before exporting.');
   if (!Number.isFinite(project.canvas.fps) || project.canvas.fps <= 0 || project.canvas.fps > 120) throw new Error('The project frame rate must be between 1 and 120 fps.');
   if (!Number.isFinite(project.canvas.width) || project.canvas.width <= 0 || !Number.isFinite(project.canvas.height) || project.canvas.height <= 0) {
     throw new Error('The project canvas dimensions must be greater than zero.');
   }
   video.sort((a, b) => a.trackIndex - b.trackIndex || a.clip.start - b.clip.start);
   audio.sort((a, b) => a.trackIndex - b.trackIndex || a.clip.start - b.clip.start);
-  if (!video.length && !audio.length && !project.textOverlays.length) throw new Error('Add a visible video/image clip, audio clip, title, or caption before exporting.');
+  if (!video.length && !audio.length && !project.textOverlays.length && !(project.elements ?? []).length) throw new Error('Add a visible video/image clip, audio clip, title, caption, or element before exporting.');
   return { duration, fps: project.canvas.fps, video, audio };
 }
 
@@ -108,11 +111,13 @@ export function drawEditedImage(
   }
 }
 
-export async function renderEditedImage(asset: MediaAsset, project: ProjectDocument): Promise<Blob> {
-  if (asset.kind !== 'image') throw new Error('PNG export is only available for image assets.');
+export type ImageExportType = 'image/png' | 'image/jpeg' | 'image/webp';
+
+export async function renderEditedImage(asset: MediaAsset | null, project: ProjectDocument, type: ImageExportType = 'image/png'): Promise<Blob> {
+  if (!project.imageLayers.length && asset?.kind !== 'image') throw new Error('Image export is only available for image assets and layered compositions.');
   if (typeof createImageBitmap !== 'function') throw new Error('This browser does not support image export. Use a current version of Chrome, Edge, or Firefox.');
 
-  if (project.imageLayers.length) return renderImageComposition(project);
+  if (project.imageLayers.length || !asset) return renderImageComposition(project, type);
 
   const bitmap = await createImageBitmap(await loadAsset(asset, new AbortController().signal));
   try {
@@ -124,37 +129,43 @@ export async function renderEditedImage(asset: MediaAsset, project: ProjectDocum
     if (!context) throw new Error('Could not initialize the image rendering canvas.');
     drawEditedImage(context, bitmap, canvas.width, canvas.height, asset.id, project.effects, project.colorAdjustments[asset.id]);
     return await new Promise<Blob>((resolve, reject) => {
-      canvas.toBlob((blob) => blob ? resolve(blob) : reject(new Error('The browser could not encode the edited image as PNG.')), 'image/png');
+      canvas.toBlob((blob) => blob ? resolve(blob) : reject(new Error('The browser could not encode the edited image.')), type, 0.92);
     });
   } finally {
     bitmap.close();
   }
 }
 
-async function renderImageComposition(project: ProjectDocument): Promise<Blob> {
+async function renderImageComposition(project: ProjectDocument, type: ImageExportType): Promise<Blob> {
   const canvas = document.createElement('canvas');
   canvas.width = project.canvas.width;
   canvas.height = project.canvas.height;
   const context = canvas.getContext('2d');
   if (!context) throw new Error('Could not initialize the image composition canvas.');
+  if (type === 'image/jpeg') {
+    // JPEG has no alpha channel; flatten onto the project background like the preview does.
+    context.fillStyle = project.canvas.background;
+    context.fillRect(0, 0, canvas.width, canvas.height);
+  }
   const assets = new Map(project.assets.map((asset) => [asset.id, asset]));
   for (const layer of project.imageLayers) {
     if (!layer.visible) continue;
-    const asset = assets.get(layer.assetId);
-    if (!asset) continue;
-    const bitmap = await createImageBitmap(await loadAsset(asset, new AbortController().signal));
+    const vector = !!(layer.shape || layer.text);
+    const asset = vector ? undefined : assets.get(layer.assetId);
+    if (!vector && !asset) continue;
+    const bitmap = asset ? await createImageBitmap(await loadAsset(asset, new AbortController().signal)) : undefined;
     try {
-      const ratio = Math.min(canvas.width / bitmap.width, canvas.height / bitmap.height);
-      const width = bitmap.width * ratio;
-      const height = bitmap.height * ratio;
-      const effect = effectStyle(project.effects, asset.id, project.colorAdjustments[asset.id]);
+      const ratio = bitmap ? Math.min(canvas.width / bitmap.width, canvas.height / bitmap.height) : 1;
+      const width = (bitmap?.width ?? 0) * ratio;
+      const height = (bitmap?.height ?? 0) * ratio;
+      const effect = asset ? effectStyle(project.effects, asset.id, project.colorAdjustments[asset.id]) : { filter: undefined, vignette: 0 };
       context.save();
       context.globalAlpha = layer.opacity;
       context.globalCompositeOperation = layer.blendMode === 'normal' ? 'source-over' : layer.blendMode;
       context.filter = effect.filter ?? 'none';
       context.translate(canvas.width / 2 + layer.x * canvas.width / 100, canvas.height / 2 + layer.y * canvas.height / 100);
       context.rotate(layer.rotation * Math.PI / 180);
-      context.scale(layer.scale, layer.scale);
+      context.scale(layer.scale * (layer.flipX ? -1 : 1), layer.scale * (layer.flipY ? -1 : 1));
       if (layer.mask === 'ellipse') {
         context.beginPath();
         context.ellipse(0, 0, canvas.width / 2, canvas.height / 2, 0, 0, Math.PI * 2);
@@ -162,13 +173,14 @@ async function renderImageComposition(project: ProjectDocument): Promise<Blob> {
       }
       context.beginPath();
       context.rect(
-        canvas.width * (layer.cropLeft ?? 0),
-        canvas.height * (layer.cropTop ?? 0),
+        -canvas.width / 2 + canvas.width * (layer.cropLeft ?? 0),
+        -canvas.height / 2 + canvas.height * (layer.cropTop ?? 0),
         canvas.width * (1 - (layer.cropLeft ?? 0) - (layer.cropRight ?? 0)),
         canvas.height * (1 - (layer.cropTop ?? 0) - (layer.cropBottom ?? 0)),
       );
       context.clip();
-      context.drawImage(bitmap, -width / 2, -height / 2, width, height);
+      if (bitmap) context.drawImage(bitmap, -width / 2, -height / 2, width, height);
+      else drawVectorLayer(context, layer);
       context.restore();
       if (effect.vignette > 0) {
         const gradient = context.createRadialGradient(canvas.width / 2, canvas.height / 2, canvas.height * 0.16, canvas.width / 2, canvas.height / 2, canvas.height * 0.72);
@@ -178,11 +190,11 @@ async function renderImageComposition(project: ProjectDocument): Promise<Blob> {
         context.fillRect(0, 0, canvas.width, canvas.height);
       }
     } finally {
-      bitmap.close();
+      bitmap?.close();
     }
   }
   return await new Promise<Blob>((resolve, reject) => {
-    canvas.toBlob((blob) => blob ? resolve(blob) : reject(new Error('The browser could not encode the image composition as PNG.')), 'image/png');
+    canvas.toBlob((blob) => blob ? resolve(blob) : reject(new Error('The browser could not encode the image composition.')), type, 0.92);
   });
 }
 
@@ -226,17 +238,33 @@ function drawCover(context: CanvasRenderingContext2D, source: CanvasImageSource,
   context.drawImage(source, -drawWidth / 2, -drawHeight / 2, drawWidth, drawHeight);
 }
 
+export type VideoExportFormat = 'webm' | 'mp4';
+const VIDEO_MIME_TYPES: Record<VideoExportFormat, string[]> = {
+  webm: ['video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm'],
+  mp4: ['video/mp4;codecs=avc1.640028,mp4a.40.2', 'video/mp4;codecs=avc1,mp4a', 'video/mp4'],
+};
+
+/** Formats the current browser's MediaRecorder can encode. */
+export function supportedVideoFormats(): VideoExportFormat[] {
+  if (typeof MediaRecorder === 'undefined' || typeof MediaRecorder.isTypeSupported !== 'function') return [];
+  return (Object.keys(VIDEO_MIME_TYPES) as VideoExportFormat[]).filter((format) => VIDEO_MIME_TYPES[format].some((type) => MediaRecorder.isTypeSupported(type)));
+}
+
+export type VideoExportOptions = { format?: VideoExportFormat; videoBitsPerSecond?: number };
+
 export async function renderProjectVideo(
   project: ProjectDocument,
   onProgress: (progress: number) => void,
   signal: AbortSignal,
+  options: VideoExportOptions = {},
 ): Promise<Blob> {
   const plan = createExportPlan(project);
   if (typeof MediaRecorder === 'undefined' || typeof HTMLCanvasElement.prototype.captureStream !== 'function') {
     throw new Error('This browser does not support video rendering. Use a current version of Chrome, Edge, or Firefox.');
   }
-  const mimeType = ['video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm'].find((type) => MediaRecorder.isTypeSupported(type));
-  if (!mimeType) throw new Error('This browser does not support WebM video encoding.');
+  const format = options.format ?? 'webm';
+  const mimeType = VIDEO_MIME_TYPES[format].find((type) => MediaRecorder.isTypeSupported(type));
+  if (!mimeType) throw new Error(`This browser does not support ${format.toUpperCase()} video encoding.${format === 'mp4' ? ' Choose WebM, or use a current version of Chrome or Edge.' : ''}`);
 
   const canvas = document.createElement('canvas');
   canvas.width = project.canvas.width;
@@ -328,7 +356,7 @@ export async function renderProjectVideo(
     if (audioDestination) tracks.push(...audioDestination.stream.getAudioTracks());
     outputStream = new MediaStream(tracks);
     const chunks: BlobPart[] = [];
-    recorder = new MediaRecorder(outputStream, { mimeType });
+    recorder = new MediaRecorder(outputStream, { mimeType, videoBitsPerSecond: options.videoBitsPerSecond });
     const stopped = new Promise<Blob>((resolve, reject) => {
       recorder!.addEventListener('dataavailable', (event) => {
         if (event.data.size) chunks.push(event.data);
@@ -344,9 +372,20 @@ export async function renderProjectVideo(
       for (const item of plan.video) {
         if (time < item.clip.start || time >= item.clip.start + item.clip.duration) continue;
         const effect = effectStyle(project.effects, item.asset.id, project.colorAdjustments[item.asset.id]);
+        const motion = clipMotionAt(item.clip, time);
+        if (motion.opacity <= 0 || motion.reveal <= 0) continue;
         context.save();
-        context.globalAlpha = clipVisualOpacityAt(item.clip, time);
-        context.filter = effect.filter ?? 'none';
+        context.globalAlpha = motion.opacity;
+        const blurFilter = motion.blur > 0 ? `blur(${motion.blur * canvas.width}px)` : '';
+        context.filter = [effect.filter, blurFilter].filter(Boolean).join(' ') || 'none';
+        if (motion.reveal < 1) {
+          context.beginPath();
+          context.rect(0, 0, canvas.width * motion.reveal, canvas.height);
+          context.clip();
+        }
+        context.translate(canvas.width * (0.5 + motion.offsetX), canvas.height * (0.5 + motion.offsetY));
+        context.scale(motion.scale, motion.scale);
+        context.translate(-canvas.width / 2, -canvas.height / 2);
         if (item.asset.kind === 'image') {
           const image = imageSources.get(item.asset.id);
           if (image?.naturalWidth && image.naturalHeight) drawCover(context, image, image.naturalWidth, image.naturalHeight, canvas.width, canvas.height, item.clip, time - item.clip.start);
@@ -365,14 +404,18 @@ export async function renderProjectVideo(
           context.fillRect(0, 0, canvas.width, canvas.height);
         }
       }
+      for (const element of project.elements ?? []) drawTimelineElement(context, element, time, canvas.width, canvas.height);
       for (const overlay of project.textOverlays) {
         if (time < overlay.start || time >= overlay.start + overlay.duration) continue;
         const fontSize = Math.round(overlay.fontSize * canvas.width / 1080);
+        const textMotion = textMotionAt(overlay, time);
+        if (!textMotion.visibleText || textMotion.opacity <= 0) continue;
         context.save();
+        context.globalAlpha = textMotion.opacity;
         const fontFamily = overlay.fontFamily ?? 'Manrope';
         const fontWeight = overlay.fontWeight ?? 'bold';
         context.font = `${overlay.italic ? 'italic ' : ''}${fontWeight} ${fontSize}px ${fontFamily}, sans-serif`;
-        const lines = overlay.text.split('\n');
+        const lines = textMotion.visibleText.split('\n');
         const maxWidth = canvas.width * 0.88;
         const wrapped: string[] = [];
         for (const line of lines) {
@@ -398,6 +441,11 @@ export async function renderProjectVideo(
           : overlay.position === 'bottom'
             ? canvas.height * 0.86 - contentHeight / 2
             : canvas.height / 2;
+        if (textMotion.offsetY || textMotion.scale !== 1) {
+          context.translate(canvas.width / 2, centerY + textMotion.offsetY * canvas.height);
+          context.scale(textMotion.scale, textMotion.scale);
+          context.translate(-canvas.width / 2, -centerY);
+        }
         const captionBoxWidth = Math.min(maxWidth, Math.max(...wrapped.map((line) => context.measureText(line).width)) + fontSize);
         const captionBoxLeft = textAlign === 'left'
           ? canvas.width * 0.06

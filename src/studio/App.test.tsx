@@ -116,9 +116,9 @@ describe('editor media and timeline flow', () => {
     await waitFor(() => expect(renderEditedImage).toHaveBeenCalledTimes(1));
     const [asset, exportedProject] = vi.mocked(renderEditedImage).mock.calls[0];
     expect(asset).toMatchObject({ name: 'poster.png', kind: 'image' });
-    expect(exportedProject.effects).toContainEqual(expect.objectContaining({ assetId: asset.id, type: 'vivid' }));
-    expect(exportedProject.colorAdjustments[asset.id].exposure).toBe(24);
-    expect(document.querySelector('.toast')?.textContent).toContain('Edited image downloaded as PNG');
+    expect(exportedProject.effects).toContainEqual(expect.objectContaining({ assetId: asset!.id, type: 'vivid' }));
+    expect(exportedProject.colorAdjustments[asset!.id].exposure).toBe(24);
+    expect(document.querySelector('.toast')?.textContent).toContain('Layered composition downloaded as PNG');
   });
 
   it('rejects visual transform values outside supported bounds', () => {
@@ -280,6 +280,7 @@ describe('editor media and timeline flow', () => {
       expect.objectContaining({ clips: [expect.objectContaining({ id: 'clip-1' })] }),
       expect.any(Function),
       expect.any(AbortSignal),
+      expect.objectContaining({ format: 'webm' }),
     );
   });
 
@@ -528,7 +529,7 @@ describe('editor media and timeline flow', () => {
       const saved = JSON.parse(localStorage.getItem('frameforge:last-project') ?? '{}');
       expect(saved.clips?.[0]).toMatchObject({ x: 90, scale: 1.5, rotation: 30, opacity: 0.5 });
     });
-    await waitFor(() => expect(document.querySelector<HTMLImageElement>('.timeline-composition-layer img')?.style.transform).toBe('translate(90px, 0px) rotate(30deg) scale(1.5)'));
+    await waitFor(() => expect(document.querySelector<HTMLImageElement>('.timeline-composition-layer img')?.style.transform).toBe('translate(8.333333333333332%, 0%) rotate(30deg) scale(1.5)'));
     expect(document.querySelector<HTMLElement>('.timeline-composition-layer')?.style.opacity).toBe('0.5');
 
     fireEvent.keyDown(window, { key: 'z', ctrlKey: true });
@@ -557,7 +558,7 @@ describe('editor media and timeline flow', () => {
         { time: 0, x: 90, y: 0, scale: 1, rotation: 0, opacity: 1 },
       ]);
     });
-    expect(document.querySelector<HTMLImageElement>('.timeline-composition-layer img')?.style.transform).toBe('translate(90px, 0px) rotate(0deg) scale(1)');
+    expect(document.querySelector<HTMLImageElement>('.timeline-composition-layer img')?.style.transform).toBe('translate(8.333333333333332%, 0%) rotate(0deg) scale(1)');
 
     fireEvent.click(screen.getByRole('button', { name: 'Remove keyframe' }));
     await waitFor(() => {
@@ -709,7 +710,7 @@ describe('editor media and timeline flow', () => {
 
     render(<App />);
     fireEvent.click(screen.getByRole('button', { name: 'Untitled story' }));
-    fireEvent.click(await screen.findByRole('button', { name: /Remote cut/ }));
+    fireEvent.click(await screen.findByRole('button', { name: /^Remote cut/ }));
 
     await waitFor(() => expect(screen.getByRole('button', { name: 'Remote cut' })).toBeTruthy());
     const projectRequest = fetchMock.mock.calls.find(([url]) => String(url).endsWith('/projects/cloud-project-1'));
@@ -838,7 +839,7 @@ describe('editor media and timeline flow', () => {
 
     render(<App />);
     fireEvent.click(screen.getByRole('button', { name: 'Untitled story' }));
-    fireEvent.click(await screen.findByRole('button', { name: /Cloud media cut/ }));
+    fireEvent.click(await screen.findByRole('button', { name: /^Cloud media cut/ }));
     await waitFor(() => expect(document.querySelector('.asset-row')).not.toBeNull());
     fireEvent.click(document.querySelector('.asset-row')!);
 
@@ -846,5 +847,97 @@ describe('editor media and timeline flow', () => {
     const contentRequest = fetchMock.mock.calls.find(([url]) => String(url).endsWith('/media/server-asset-id/content'));
     expect(new Headers(contentRequest?.[1]?.headers).get('Authorization')).toBe('Bearer test-token');
     await waitFor(() => expect(storeMedia).toHaveBeenCalledWith('local-asset-id', expect.any(Blob)));
+  });
+
+  it('ripple deletes a clip and pulls later clips on the same track left', async () => {
+    const project = makeProject();
+    project.assets = [{ id: 'img', name: 'shot.png', kind: 'image', mimeType: 'image/png', size: 1 }];
+    project.clips = [
+      { id: 'first', assetId: 'img', trackId: 'video-1', start: 0, duration: 2, sourceOffset: 0 },
+      { id: 'second', assetId: 'img', trackId: 'video-1', start: 2, duration: 3, sourceOffset: 0 },
+      { id: 'third', assetId: 'img', trackId: 'video-1', start: 5, duration: 1, sourceOffset: 0 },
+    ];
+    localStorage.setItem('frameforge:last-project', JSON.stringify(project));
+    render(<App />);
+    fireEvent.click(document.querySelectorAll<HTMLButtonElement>('.clip')[1]);
+    fireEvent.click(screen.getByRole('button', { name: 'Ripple delete' }));
+    await waitFor(() => {
+      const clips = JSON.parse(localStorage.getItem('frameforge:last-project') ?? '{}').clips as { id: string; start: number }[];
+      expect(clips.map(({ id, start }) => [id, start])).toEqual([['first', 0], ['third', 2]]);
+    });
+  });
+
+  it('chooses a slide transition style for the selected clip', async () => {
+    const project = makeProject();
+    project.assets = [{ id: 'img', name: 'shot.png', kind: 'image', mimeType: 'image/png', size: 1 }];
+    project.clips = [{ id: 'clip', assetId: 'img', trackId: 'video-1', start: 0, duration: 4, sourceOffset: 0 }];
+    localStorage.setItem('frameforge:last-project', JSON.stringify(project));
+    render(<App />);
+    fireEvent.click(document.querySelector<HTMLButtonElement>('.clip')!);
+    fireEvent.click(screen.getByRole('button', { name: 'Transitions' }));
+    fireEvent.change(screen.getByRole('combobox', { name: 'Transition in style' }), { target: { value: 'slide-up' } });
+    await waitFor(() => expect(JSON.parse(localStorage.getItem('frameforge:last-project') ?? '{}').clips[0]).toMatchObject({ transitionInStyle: 'slide-up', transitionIn: 0.5 }));
+  });
+
+  it('adds a blank paint layer and switches to the brush', async () => {
+    Object.defineProperty(HTMLCanvasElement.prototype, 'toBlob', { configurable: true, value(callback: BlobCallback) { callback(new Blob(['png'], { type: 'image/png' })); } });
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Image Studio' }));
+    fireEvent.click(screen.getByRole('button', { name: 'New layer' }));
+    await waitFor(() => expect(screen.getByText('Paint layer 1', { selector: 'strong' })).toBeTruthy());
+    expect(screen.getByRole('radio', { name: 'Brush' }).getAttribute('aria-checked')).toBe('true');
+    expect(screen.getByRole('application', { name: 'Paint on Paint layer 1' })).toBeTruthy();
+    expect(storeMedia).toHaveBeenCalledWith(expect.any(String), expect.any(Blob));
+    fireEvent.change(screen.getByRole('combobox', { name: 'Blend mode' }), { target: { value: 'difference' } });
+    await waitFor(() => expect(JSON.parse(localStorage.getItem('frameforge:last-project') ?? '{}').imageLayers[0]).toMatchObject({ paint: true, blendMode: 'difference' }));
+  });
+
+  it('adds a shape element from the Elements library, shows it on the preview and timeline, and deletes it', async () => {
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Elements' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Add Star' }));
+    await waitFor(() => expect(JSON.parse(localStorage.getItem('frameforge:last-project') ?? '{}').elements).toEqual([expect.objectContaining({ start: 0, duration: 3, shape: expect.objectContaining({ kind: 'star' }) })]));
+    expect(screen.getByRole('button', { name: 'Star element' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Element Star' })).toBeTruthy();
+    fireEvent.change(screen.getByRole('spinbutton', { name: 'Element duration' }), { target: { value: '5' } });
+    fireEvent.change(screen.getByRole('combobox', { name: 'Element animation out' }), { target: { value: 'fade' } });
+    await waitFor(() => expect(JSON.parse(localStorage.getItem('frameforge:last-project') ?? '{}').elements[0]).toMatchObject({ duration: 5, animationOut: 'fade' }));
+    fireEvent.keyDown(window, { key: 'Delete' });
+    await waitFor(() => expect(JSON.parse(localStorage.getItem('frameforge:last-project') ?? '{}').elements).toEqual([]));
+  });
+
+  it('adds stickers and retimes them by dragging their timeline block', async () => {
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Elements' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Stickers' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Add sticker 🔥' }));
+    const block = await screen.findByRole('button', { name: 'Element 🔥' });
+    const content = block.closest<HTMLElement>('.timeline-content')!;
+    content.getBoundingClientRect = () => ({ left: 0, top: 0, width: 240, height: 100, right: 240, bottom: 100, x: 0, y: 0, toJSON: () => ({}) });
+    fireEvent.pointerDown(block, { clientX: 10, button: 0, pointerId: 1 });
+    fireEvent.pointerMove(block, { clientX: 30, pointerId: 1 });
+    fireEvent.pointerUp(block, { pointerId: 1 });
+    await waitFor(() => expect(JSON.parse(localStorage.getItem('frameforge:last-project') ?? '{}').elements[0]).toMatchObject({ start: 2, sticker: { emoji: '🔥' } }));
+  });
+
+  it('creates editable shape and text layers in Image Studio and exports them without media', async () => {
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: 'Image Studio' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Add shape layer' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Add Heart layer' }));
+    fireEvent.change(screen.getByLabelText('Shape fill'), { target: { value: '#ff0000' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Add text layer' }));
+    fireEvent.change(screen.getByRole('textbox', { name: 'Layer text' }), { target: { value: 'SALE' } });
+    fireEvent.change(screen.getByRole('combobox', { name: 'Layer font' }), { target: { value: 'Impact' } });
+    await waitFor(() => {
+      const layers = JSON.parse(localStorage.getItem('frameforge:last-project') ?? '{}').imageLayers;
+      expect(layers).toEqual([
+        expect.objectContaining({ name: 'Heart 1', assetId: '', shape: expect.objectContaining({ kind: 'heart', fill: '#ff0000' }) }),
+        expect.objectContaining({ name: 'Text 1', assetId: '', text: expect.objectContaining({ content: 'SALE', fontFamily: 'Impact' }) }),
+      ]);
+    });
+    expect(screen.getByRole('img', { name: 'Text 1' })).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Export image' }));
+    await waitFor(() => expect(renderEditedImage).toHaveBeenCalledWith(null, expect.objectContaining({ imageLayers: expect.any(Array) }), 'image/png'));
   });
 });

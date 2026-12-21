@@ -1,11 +1,14 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { Captions, FileUp, Plus, Sparkles, Trash2 } from 'lucide-react';
-import type { TextOverlay, TimelineClip, ToolId } from './model';
+import { ELEMENT_ANIMATIONS, FONT_FAMILIES, TEXT_ANIMATIONS, TRANSITION_STYLES, type ElementAnimation, type TextAnimation, type TextOverlay, type TimelineClip, type ToolId, type TransitionStyle } from './model';
+
+const transitionLabels: Record<TransitionStyle, string> = { fade: 'Fade', 'slide-left': 'Slide left', 'slide-right': 'Slide right', 'slide-up': 'Slide up', 'slide-down': 'Slide down', 'zoom-in': 'Zoom in', 'zoom-out': 'Zoom out', blur: 'Blur', wipe: 'Wipe' };
+const animationLabels: Record<TextAnimation, string> = { none: 'None', fade: 'Fade in', pop: 'Pop', 'slide-up': 'Slide up', typewriter: 'Typewriter' };
 import { parseSubRip, parseWebVtt, serializeSubRip, serializeWebVtt } from './subtitles';
 
 type CreativeTool = Extract<ToolId, 'text' | 'captions' | 'transitions' | 'ai'>;
 
-export function CreativeToolsPanel({ tool, overlays, playhead, selectedClip, onAddOverlays, onUpdateOverlay, onRemoveOverlay, onSetPlayhead, onTransitionChange }: {
+export function CreativeToolsPanel({ tool, overlays, playhead, selectedClip, onAddOverlays, onUpdateOverlay, onRemoveOverlay, onSetPlayhead, onTransitionChange, onTransitionStyleChange }: {
   tool: CreativeTool;
   overlays: TextOverlay[];
   playhead: number;
@@ -15,6 +18,7 @@ export function CreativeToolsPanel({ tool, overlays, playhead, selectedClip, onA
   onRemoveOverlay: (id: string) => void;
   onSetPlayhead: (time: number) => void;
   onTransitionChange: (field: 'transitionIn' | 'transitionOut', value: number) => void;
+  onTransitionStyleChange?: (field: 'transitionInStyle' | 'transitionOutStyle', style: TransitionStyle) => void;
 }) {
   const isCaption = tool === 'captions';
   const fileInput = useRef<HTMLInputElement>(null);
@@ -27,6 +31,7 @@ export function CreativeToolsPanel({ tool, overlays, playhead, selectedClip, onA
   const [fontFamily, setFontFamily] = useState<NonNullable<TextOverlay['fontFamily']>>('Manrope');
   const [fontWeight, setFontWeight] = useState<NonNullable<TextOverlay['fontWeight']>>('bold');
   const [italic, setItalic] = useState(false);
+  const [animation, setAnimation] = useState<TextAnimation>('none');
   const [color, setColor] = useState('#ffffff');
   const [outlineColor, setOutlineColor] = useState('#111111');
   const [outlineWidth, setOutlineWidth] = useState('0');
@@ -43,6 +48,7 @@ export function CreativeToolsPanel({ tool, overlays, playhead, selectedClip, onA
     setFontFamily('Manrope');
     setFontWeight('bold');
     setItalic(false);
+    setAnimation('none');
     setColor('#ffffff');
     setOutlineColor('#111111');
     setOutlineWidth('0');
@@ -78,6 +84,7 @@ export function CreativeToolsPanel({ tool, overlays, playhead, selectedClip, onA
       italic,
       outlineColor,
       outlineWidth: strokeWidth,
+      animation: animation === 'none' ? undefined : animation,
     }]);
     setText('');
   }
@@ -128,15 +135,17 @@ export function CreativeToolsPanel({ tool, overlays, playhead, selectedClip, onA
   if (tool === 'transitions') {
     const maxDuration = selectedClip ? Math.max(0, Math.min(2, selectedClip.duration / 2)) : 0;
     return <div className="creative-panel">
-      <div className="creative-intro"><span className="eyebrow">CLIP TRANSITIONS</span><p>Fade selected visual or audio clips in and out. Fades are included in preview and WebM export.</p></div>
+      <div className="creative-intro"><span className="eyebrow">CLIP TRANSITIONS</span><p>Choose how the selected clip enters and leaves. Visual styles apply to video and image clips; audio clips always fade their volume. Included in preview and export.</p></div>
       {!selectedClip ? <div className="creative-empty">Select a video, image, or audio clip in the timeline to adjust its fades.</div> : <>
         <div className="transition-card">
-          <strong>Fade in</strong>
+          <strong>In</strong>
+          {onTransitionStyleChange && <select aria-label="Transition in style" value={selectedClip.transitionInStyle ?? 'fade'} onChange={(event) => onTransitionStyleChange('transitionInStyle', event.target.value as TransitionStyle)}>{TRANSITION_STYLES.map((style) => <option key={style} value={style}>{transitionLabels[style]}</option>)}</select>}
           <label htmlFor="transition-in">Duration <output>{(selectedClip.transitionIn ?? 0).toFixed(1)} s</output></label>
           <input id="transition-in" aria-label="Fade in duration" type="range" min="0" max={maxDuration} step="0.1" value={selectedClip.transitionIn ?? 0} onChange={(event) => updateTransition('transitionIn', Number(event.target.value))}/>
         </div>
         <div className="transition-card">
-          <strong>Fade out</strong>
+          <strong>Out</strong>
+          {onTransitionStyleChange && <select aria-label="Transition out style" value={selectedClip.transitionOutStyle ?? 'fade'} onChange={(event) => onTransitionStyleChange('transitionOutStyle', event.target.value as TransitionStyle)}>{TRANSITION_STYLES.map((style) => <option key={style} value={style}>{transitionLabels[style]}</option>)}</select>}
           <label htmlFor="transition-out">Duration <output>{(selectedClip.transitionOut ?? 0).toFixed(1)} s</output></label>
           <input id="transition-out" aria-label="Fade out duration" type="range" min="0" max={maxDuration} step="0.1" value={selectedClip.transitionOut ?? 0} onChange={(event) => updateTransition('transitionOut', Number(event.target.value))}/>
         </div>
@@ -165,10 +174,10 @@ export function CreativeToolsPanel({ tool, overlays, playhead, selectedClip, onA
       </div>
       <div className="creative-form-row">
         <label>Alignment<select aria-label="Text alignment" value={align} onChange={(event) => setAlign(event.target.value as NonNullable<TextOverlay['align']>)}><option value="left">Left</option><option value="center">Center</option><option value="right">Right</option></select></label>
-        <span />
+        <label>Animation<select aria-label="Text animation" value={animation} onChange={(event) => setAnimation(event.target.value as TextAnimation)}>{TEXT_ANIMATIONS.map((item) => <option key={item} value={item}>{animationLabels[item]}</option>)}</select></label>
       </div>
       <div className="creative-form-row">
-        <label>Font<select value={fontFamily} onChange={(event) => setFontFamily(event.target.value as NonNullable<TextOverlay['fontFamily']>)}><option value="Manrope">Manrope</option><option value="Arial">Arial</option><option value="Georgia">Georgia</option></select></label>
+        <label>Font<select value={fontFamily} onChange={(event) => setFontFamily(event.target.value as NonNullable<TextOverlay['fontFamily']>)}>{FONT_FAMILIES.map((font) => <option key={font} value={font}>{font}</option>)}</select></label>
         <label>Weight<select value={fontWeight} onChange={(event) => setFontWeight(event.target.value as NonNullable<TextOverlay['fontWeight']>)}><option value="normal">Regular</option><option value="bold">Bold</option></select></label>
       </div>
       <div className="creative-form-row creative-style-row">
@@ -185,7 +194,7 @@ export function CreativeToolsPanel({ tool, overlays, playhead, selectedClip, onA
       <div className="overlay-card-head"><button className="overlay-time" onClick={() => onSetPlayhead(overlay.start)}>{overlay.start.toFixed(1)}s · {overlay.duration.toFixed(1)}s</button><button className="effect-remove" aria-label={`Remove ${isCaption ? 'caption' : 'title'}: ${overlay.text.slice(0, 40)}`} onClick={() => onRemoveOverlay(overlay.id)}><Trash2 size={13}/></button></div>
       <textarea aria-label={`Edit ${isCaption ? 'caption' : 'title'}`} value={overlay.text} onChange={(event) => onUpdateOverlay({ ...overlay, text: event.target.value })}/>
       <div className="creative-form-row">
-        <label>Font<select aria-label={`Font for ${overlay.text}`} value={overlay.fontFamily ?? 'Manrope'} onChange={(event) => onUpdateOverlay({ ...overlay, fontFamily: event.target.value as NonNullable<TextOverlay['fontFamily']> })}><option value="Manrope">Manrope</option><option value="Arial">Arial</option><option value="Georgia">Georgia</option></select></label>
+        <label>Font<select aria-label={`Font for ${overlay.text}`} value={overlay.fontFamily ?? 'Manrope'} onChange={(event) => onUpdateOverlay({ ...overlay, fontFamily: event.target.value as NonNullable<TextOverlay['fontFamily']> })}>{FONT_FAMILIES.map((font) => <option key={font} value={font}>{font}</option>)}</select></label>
         <label>Size<input aria-label={`Size for ${overlay.text}`} type="number" min="14" max="160" value={overlay.fontSize} onChange={(event) => {
           const value = Number(event.target.value);
           if (Number.isFinite(value) && value >= 14 && value <= 160) onUpdateOverlay({ ...overlay, fontSize: value });
@@ -203,7 +212,8 @@ export function CreativeToolsPanel({ tool, overlays, playhead, selectedClip, onA
         <label>Position<select aria-label={`Position for ${overlay.text}`} value={overlay.position} onChange={(event) => onUpdateOverlay({ ...overlay, position: event.target.value as TextOverlay['position'] })}><option value="top">Top</option><option value="center">Center</option><option value="bottom">Bottom</option></select></label>
         <label>Alignment<select aria-label={`Alignment for ${overlay.text}`} value={overlay.align ?? 'center'} onChange={(event) => onUpdateOverlay({ ...overlay, align: event.target.value as NonNullable<TextOverlay['align']> })}><option value="left">Left</option><option value="center">Center</option><option value="right">Right</option></select></label>
       </div>
-      <div className="creative-form-row"><label>Weight<select aria-label={`Weight for ${overlay.text}`} value={overlay.fontWeight ?? 'bold'} onChange={(event) => onUpdateOverlay({ ...overlay, fontWeight: event.target.value as NonNullable<TextOverlay['fontWeight']> })}><option value="normal">Regular</option><option value="bold">Bold</option></select></label><span /></div>
+      <div className="creative-form-row"><label>Weight<select aria-label={`Weight for ${overlay.text}`} value={overlay.fontWeight ?? 'bold'} onChange={(event) => onUpdateOverlay({ ...overlay, fontWeight: event.target.value as NonNullable<TextOverlay['fontWeight']> })}><option value="normal">Regular</option><option value="bold">Bold</option></select></label><label>Animation<select aria-label={`Animation for ${overlay.text}`} value={overlay.animation ?? 'none'} onChange={(event) => onUpdateOverlay({ ...overlay, animation: event.target.value === 'none' ? undefined : event.target.value as TextAnimation })}>{TEXT_ANIMATIONS.map((item) => <option key={item} value={item}>{animationLabels[item]}</option>)}</select></label></div>
+      <div className="creative-form-row"><label>Animation out<select aria-label={`Animation out for ${overlay.text}`} value={overlay.animationOut ?? 'none'} onChange={(event) => onUpdateOverlay({ ...overlay, animationOut: event.target.value === 'none' ? undefined : event.target.value as ElementAnimation })}>{ELEMENT_ANIMATIONS.map((item) => <option key={item} value={item}>{item === 'none' ? 'None' : animationLabels[item]}</option>)}</select></label><span /></div>
       <label className="creative-check"><input aria-label={`Italic for ${overlay.text}`} type="checkbox" checked={overlay.italic ?? false} onChange={(event) => onUpdateOverlay({ ...overlay, italic: event.target.checked })}/> Italic</label>
     </section>)}</div> : <div className="creative-empty">Nothing here yet. Add one above.</div>}
   </div>;
